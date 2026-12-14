@@ -20,20 +20,20 @@ BORDER_PX=1
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 cleanup() {
-    pkill -f "st.*" -P $$ 2>/dev/null || true
+    pkill -f "(st|fiftasm).*" -P $$ 2>/dev/null || true
     [ -n "${WM_PID:-}" ] && kill "$WM_PID" 2>/dev/null || true
     [ -n "${XE_PID:-}" ] && kill "$XE_PID" 2>/dev/null || true
     rm -f "/tmp/.X11-unix/X${DISP#:}" "/tmp/.X${DISP#:}-lock"
 }
 trap cleanup EXIT INT TERM
 
-make fiwmasm >/dev/null || exit 1
+make fiftasm fiwmasm >/dev/null || exit 1
 
 Xephyr "$DISP" -screen "${SCREEN_W}x${SCREEN_H}" -ac -noreset >/dev/null 2>&1 &
 XE_PID=$!
 sleep 0.7
 
-DISPLAY="$DISP" ./fiwmasm >/dev/null 2>&1 &
+PATH="$PWD:$PATH" DISPLAY="$DISP" ./fiwmasm >/dev/null 2>&1 &
 WM_PID=$!
 sleep 0.5
 export DISPLAY="$DISP"
@@ -47,7 +47,7 @@ out = subprocess.check_output(['xwininfo', '-root', '-tree']).decode('utf-8')
 # e.g. 0x200002 \"st\": (\"st\" \"st\")  392x568+402+26  +402+26
 wins = []
 for line in out.splitlines():
-    if '\"st\"' in line and '+402' in line or ('\"st\"' in line and '+4+' in line) or ('\"st\"' in line and '+26' in line):
+    if any(t in line for t in ('\"st\"', '\"fiftasm\"', 'st-256color')) and any(p in line for p in ('+402', '+4+', '+26')):
         m = re.search(r'([0-9]+)x([0-9]+)\+([0-9\-]+)\+([0-9\-]+)', line)
         if m:
             w, h, x, y = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))

@@ -45,6 +45,17 @@ else
     exit 1
 fi
 
+# Alt+Shift+2 envia a janela flutuante para o workspace 2 preservando modo e posicao
+xdotool key alt+shift+2; sleep 0.3
+xdotool key alt+2; sleep 0.5
+WS2_GEOM=$(geom)
+if [ "$WS2_GEOM" = "$MOVED" ]; then
+    echo "  [PASS] Alt+Shift+2 preservou modo flutuante e posicao no workspace destino ($WS2_GEOM)"
+else
+    echo "  [FAIL] Alt+Shift+2 perdeu modo/posicao flutuante: esperado='$MOVED' obtido='$WS2_GEOM'"
+    exit 1
+fi
+
 # Alt+Shift+f de novo volta ao tiling
 xdotool key alt+shift+f; sleep 0.4
 UNF=$(geom)

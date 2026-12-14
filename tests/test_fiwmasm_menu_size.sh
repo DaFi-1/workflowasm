@@ -10,28 +10,30 @@ OUT="$TMP/size.txt"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 cleanup() {
+    pkill -f "(st|fiftasm).*" -P $$ 2>/dev/null || true
     [ -n "${WM_PID:-}" ] && kill "$WM_PID" 2>/dev/null
     [ -n "${XE_PID:-}" ] && kill "$XE_PID" 2>/dev/null
     rm -rf "$TMP" "/tmp/.X11-unix/X${DISP#:}" "/tmp/.X${DISP#:}-lock"
 }
 trap cleanup EXIT INT TERM
 
-make fiwmasm >/dev/null || exit 1
+rm -f "/tmp/.X11-unix/X${DISP#:}" "/tmp/.X${DISP#:}-lock"
+make fiftasm fiwmasm >/dev/null || exit 1
 
 # HOME falso: o launcher do WM executa $HOME/dotfiles/scripts/nviciod.sh
 mkdir -p "$TMP/dotfiles/scripts"
 cat > "$TMP/dotfiles/scripts/nviciod.sh" <<SCRIPT
 #!/bin/bash
-exec st -c Nviciod -e bash -c 'sleep 0.3; stty size > "$OUT"'
+exec "$PWD/fiftasm" -c Nviciod -e bash -c 'sleep 0.3; stty size > "$OUT"'
 SCRIPT
 chmod +x "$TMP/dotfiles/scripts/nviciod.sh"
 
 Xephyr "$DISP" -screen 800x600 -ac -noreset >/dev/null 2>&1 &
 XE_PID=$!
 sleep 0.7
-HOME="$TMP" DISPLAY="$DISP" ./fiwmasm >/dev/null 2>&1 &
+PATH="$PWD:$PATH" HOME="$TMP" DISPLAY="$DISP" ./fiwmasm >/dev/null 2>&1 &
 WM_PID=$!
-sleep 0.5
+sleep 0.9
 
 DISPLAY="$DISP" xdotool key alt+d
 for _ in $(seq 1 30); do [ -s "$OUT" ] && break; sleep 0.1; done
