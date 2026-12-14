@@ -806,20 +806,7 @@ key_hjkl_disp:
 
     /* Warp the pointer to the moved window: otherwise the window that lands under the
        (stationary) pointer steals focus through focus-follows-mouse (EnterNotify). */
-    mov eax, [rip + warp_x]
-    cmp eax, -1
-    je hjkl_apply_focus         /* moved window is floating/fullscreen: nothing to warp to */
-    mov edx, [rip + warp_y]
-    shl edx, 16
-    and eax, 0xFFFF
-    or eax, edx
-    mov [r15 + 20], eax         /* dst_x, dst_y */
-    mov dword ptr [r15 + 0], (6 << 16) | 41   /* Opcode 41: X_WarpPointer, 6 words */
-    mov dword ptr [r15 + 4], 0                /* src_window = None */
-    mov eax, [rip + root_win]
-    mov [r15 + 8], eax                        /* dst_window = root */
-    mov qword ptr [r15 + 12], 0               /* src_x, src_y, src_w, src_h = 0 */
-    add r15, 24
+    call emit_warp_pointer
 
 hjkl_apply_focus:
     /* Update focus and tree history to target node (r12) */
@@ -1137,9 +1124,37 @@ pwf_done:
     ret
 
 win_restore_layout:
+    call get_active_leaf
+    jz 1f
+    mov [rip + warp_win], edx
+1:
+    mov dword ptr [rip + warp_x], -1
     mov edi, r14d
     call bsp_arrange_ws_buf
+    mov dword ptr [rip + warp_win], 0
+    call emit_warp_pointer
     jmp event_loop
+
+/*
+ * emit_warp_pointer(r15 = cursor)
+ * Warps pointer to [warp_x, warp_y] if warp_x != -1.
+ */
+emit_warp_pointer:
+    mov eax, [rip + warp_x]
+    cmp eax, -1
+    je 1f
+    mov edx, [rip + warp_y]
+    shl edx, 16
+    and eax, 0xFFFF
+    or eax, edx
+    mov [r15 + 20], eax         /* dst_x, dst_y */
+    mov dword ptr [r15 + 0], (6 << 16) | 41   /* Opcode 41: X_WarpPointer, 6 words */
+    mov dword ptr [r15 + 4], 0                /* src_window = None */
+    mov eax, [rip + root_win]
+    mov [r15 + 8], eax                        /* dst_window = root */
+    mov qword ptr [r15 + 12], 0               /* src_x, src_y, src_w, src_h = 0 */
+    add r15, 24
+1:  ret
 
 /*
  * get_active_leaf() -> rax = leaf_node, edx = win_id (ZF set if no active window)
