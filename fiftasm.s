@@ -1496,13 +1496,9 @@ xseturgency:
 	cmovne	%ecx, %edx
 	movl	%edx, 24(%rsp)          # wm_hints.flags
 	movl	$1, 28(%rsp)            # wm_hints.input = True (1)
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movq	%rsp, %rsi              # buf
-	movl	$60, %edx               # count = 60 bytes
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)               # dpy->request++
+	movq	%rsp, %rdi              # buf
+	movl	$60, %esi               # count = 60 bytes
+	call	wire_send_buf
 	addq	$72, %rsp
 .Lxsu_ret:
 	ret
@@ -5800,6 +5796,45 @@ xdrawcursor:
 .L1050:
 	call	*__stack_chk_fail@GOTPCREL(%rip)
 	.size	xdrawcursor, .-xdrawcursor
+	.section	.text.wire_send_buf,"ax",@progbits
+	.p2align 4
+	.type	wire_send_buf, @function
+wire_send_buf:
+	# Flush pending Xlib/XRender output buffer with guaranteed 16-byte stack alignment
+	pushq	%rbp
+	movq	%rsp, %rbp
+	pushq	%r12
+	pushq	%rbx
+	pushq	%r10
+	pushq	%r9
+	pushq	%r8
+	andq	$-16, %rsp
+	movq	xw(%rip), %rax
+	testq	%rax, %rax
+	je	.Lwsb_ret
+	movq	%rdi, %rbx
+	movl	%esi, %r12d
+	movq	%rax, %rdi
+	call	*XFlush@GOTPCREL(%rip)
+	movq	xw(%rip), %rax
+	movl	16(%rax), %edi          # dpy->fd
+	movq	%rbx, %rsi
+	movl	%r12d, %edx
+	movl	$1, %eax                # SYS_write
+	syscall
+	movq	xw(%rip), %rax
+	incq	152(%rax)               # dpy->request++
+.Lwsb_ret:
+	leaq	-40(%rbp), %rsp
+	popq	%r8
+	popq	%r9
+	popq	%r10
+	popq	%rbx
+	popq	%r12
+	popq	%rbp
+	ret
+	.size	wire_send_buf, .-wire_send_buf
+
 	.section	.text.wire_change_property_string,"ax",@progbits
 	.p2align 4
 	.type	wire_change_property_string, @function
@@ -5863,19 +5898,9 @@ wire_change_property_string:
 	rep stosb
 
 .Lwprop_send:
-	# Send via SYS_write (1)
-	leal	24(%rbp), %edx          # count = 24 + total_data
-	leaq	16(%rsp), %rsi          # buf
-	movq	xw(%rip), %rax
-	testq	%rax, %rax
-	je	.Lwprop_ret
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movl	$1, %eax                # SYS_write
-	syscall
-
-	# Synchronize Xlib sequence counter: dpy->request++
-	movq	xw(%rip), %rax
-	incq	152(%rax)
+	leal	24(%rbp), %esi          # count = 24 + total_data
+	leaq	16(%rsp), %rdi          # buf
+	call	wire_send_buf
 
 .Lwprop_ret:
 	leaq	544(%rsp), %rsp
@@ -5895,18 +5920,9 @@ wire_bell:
 	movb	$104, (%rsp)            # opcode = X_Bell (104)
 	movb	%dil, 1(%rsp)           # percent
 	movw	$1, 2(%rsp)             # length = 1 (4 bytes)
-
-	movl	$4, %edx                # count = 4 bytes
-	movq	%rsp, %rsi              # buf
-	movq	xw(%rip), %rax
-	testq	%rax, %rax
-	je	.Lwire_bell_ret
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movl	$1, %eax                # SYS_write
-	syscall
-
-	movq	xw(%rip), %rax
-	incq	152(%rax)
+	movq	%rsp, %rdi
+	movl	$4, %esi
+	call	wire_send_buf
 
 .Lwire_bell_ret:
 	leaq	16(%rsp), %rsp
@@ -5929,18 +5945,9 @@ wire_set_selection_owner:
 	movl	%eax, 4(%rsp)
 	movl	%edi, 8(%rsp)           # selection atom
 	movl	%esi, 12(%rsp)          # time
-
-	movl	$16, %edx               # count = 16 bytes
-	movq	%rsp, %rsi              # buf
-	movq	xw(%rip), %rax
-	testq	%rax, %rax
-	je	.Lwire_sel_ret
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movl	$1, %eax                # SYS_write
-	syscall
-
-	movq	xw(%rip), %rax
-	incq	152(%rax)
+	movq	%rsp, %rdi
+	movl	$16, %esi
+	call	wire_send_buf
 
 .Lwire_sel_ret:
 	leaq	32(%rsp), %rsp
@@ -5962,13 +5969,9 @@ wire_map_window:
 	movb	$0, 1(%rsp)             # pad = 0
 	movw	$2, 2(%rsp)             # length = 2 (8 bytes)
 	movl	%edi, 4(%rsp)           # window ID
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movq	%rsp, %rsi              # buf
-	movl	$8, %edx                # count = 8 bytes
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)               # dpy->request++
+	movq	%rsp, %rdi
+	movl	$8, %esi
+	call	wire_send_buf
 	addq	$24, %rsp
 .Lwmw_ret:
 	ret
@@ -5991,13 +5994,9 @@ wire_sync_event_mask:
 	movl	$2048, 8(%rsp)          # CWEventMask (0x800)
 	movl	200+xw(%rip), %edx
 	movl	%edx, 12(%rsp)          # event_mask
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movq	%rsp, %rsi              # buf
-	movl	$16, %edx               # count = 16 bytes
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)               # dpy->request++
+	movq	%rsp, %rdi
+	movl	$16, %esi
+	call	wire_send_buf
 	addq	$24, %rsp
 .Lwem_ret:
 	ret
@@ -6016,13 +6015,9 @@ wire_delete_property:
 	movl	$0x00030013, (%rsp)     # opcode = 19 (X_DeleteProperty), pad = 0, length = 3 (12 bytes)
 	movl	%edi, 4(%rsp)           # window
 	movl	%esi, 8(%rsp)           # property atom
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movq	%rsp, %rsi              # buf
-	movl	$12, %edx               # count = 12 bytes
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)               # dpy->request++
+	movq	%rsp, %rdi
+	movl	$12, %esi
+	call	wire_send_buf
 	addq	$24, %rsp
 .Lwdp_ret:
 	ret
@@ -6046,13 +6041,9 @@ wire_convert_selection:
 	movl	%edx, 12(%rsp)          # target = xsel.xtarget
 	movl	%edi, 16(%rsp)          # property = selection
 	movl	$0, 20(%rsp)            # time = CurrentTime (0)
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movq	%rsp, %rsi              # buf
-	movl	$24, %edx               # count = 24 bytes
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)               # dpy->request++
+	movq	%rsp, %rdi
+	movl	$24, %esi
+	call	wire_send_buf
 	addq	$24, %rsp
 .Lwcs_ret:
 	ret
@@ -6076,13 +6067,9 @@ wire_change_property_u32:
 	movl	$32, 16(%rsp)           # format = 32
 	movl	$1, 20(%rsp)            # nitems = 1
 	movl	%edx, 24(%rsp)          # value
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movq	%rsp, %rsi              # buf
-	movl	$28, %edx               # count = 28 bytes
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)               # dpy->request++
+	movq	%rsp, %rdi
+	movl	$28, %esi
+	call	wire_send_buf
 	addq	$40, %rsp
 .Lwcpu_ret:
 	ret
@@ -6154,13 +6141,9 @@ wire_change_property_win_u32:
 	movl	$32, 16(%rsp)
 	movl	$1, 20(%rsp)
 	movl	%ecx, 24(%rsp)
-	movl	16(%rax), %edi          # fd
-	movq	%rsp, %rsi
-	movl	$28, %edx
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)
+	movq	%rsp, %rdi
+	movl	$28, %esi
+	call	wire_send_buf
 	addq	$40, %rsp
 .Lwcpwu_ret:
 	ret
@@ -6175,7 +6158,24 @@ wire_change_property_win_bytes:
 	movq	xw(%rip), %rax
 	testq	%rax, %rax
 	je	.Lwcpwb_ret
+	pushq	%r14
+	pushq	%r13
+	pushq	%r12
+	pushq	%rbp
 	pushq	%rbx
+	movl	%edi, %ebp
+	movl	%esi, %r12d
+	movl	%edx, %r13d
+	movq	%rcx, %r14
+	movl	%r8d, %ebx
+	movq	%rax, %rdi
+	call	*XFlush@GOTPCREL(%rip)
+	movq	xw(%rip), %rax
+	movl	%ebp, %edi
+	movl	%r12d, %esi
+	movl	%r13d, %edx
+	movq	%r14, %rcx
+	movl	%ebx, %r8d
 	subq	$80, %rsp               # 24B hdr + 48B iovec[3] + 8B pad
 	movl	%r8d, %r9d              # str_len
 	movl	%r8d, %r10d
@@ -6217,6 +6217,10 @@ wire_change_property_win_bytes:
 	incq	152(%rax)
 	addq	$80, %rsp
 	popq	%rbx
+	popq	%rbp
+	popq	%r12
+	popq	%r13
+	popq	%r14
 .Lwcpwb_ret:
 	ret
 	.size	wire_change_property_win_bytes, .-wire_change_property_win_bytes
@@ -7259,6 +7263,9 @@ tsetmode.constprop.0:
 	cmpl	$2004, %edx
 	movl	$65536, %esi
 	je	.L1289
+	cmpl	$2026, %edx
+	movl	$262144, %esi
+	je	.L1289
 	.p2align 4
 .L1208:
 	movq	stderr(%rip), %rdi
@@ -7556,6 +7563,10 @@ xbell:
 	.string	"\033[0n"
 .LC78:
 	.string	"\033[%i;%iR"
+.LC_DECRQM_PRIV:
+	.string	"\033[?%d;%d$y"
+.LC_DECRQM_ANSI:
+	.string	"\033[%d;%d$y"
 	.section	.rodata.tputc.str1.8
 	.align 8
 .LC79:
@@ -8508,7 +8519,7 @@ tputc:
 	.long	.L1411-.L1379
 	.long	.L1411-.L1379
 	.long	.L1411-.L1379
-	.long	.L1411-.L1379
+	.long	.Ldecrqm-.L1379
 	.long	.L1411-.L1379
 	.long	.L1411-.L1379
 	.long	.L1411-.L1379
@@ -8598,6 +8609,39 @@ tputc:
 	leaq	.LC75(%rip), %rdi
 	call	*fwrite@GOTPCREL(%rip)
 	call	csidump
+	jmp	.L1312
+.Ldecrqm:
+	cmpb	$112, 593+csiescseq(%rip)
+	jne	.L1411
+	movl	524+csiescseq(%rip), %ecx
+	xorl	%r8d, %r8d
+	leaq	.LC_DECRQM_ANSI(%rip), %rdx
+	cmpb	$0, 520+csiescseq(%rip)
+	je	.Ldecrqm_reply
+	leaq	.LC_DECRQM_PRIV(%rip), %rdx
+	cmpl	$2026, %ecx
+	jne	1f
+	movl	$2, %r8d
+	movl	$1, %eax
+	testb	$4, 26+win(%rip)
+	cmovne	%eax, %r8d
+	jmp	.Ldecrqm_reply
+1:	cmpl	$2004, %ecx
+	jne	.Ldecrqm_reply
+	movl	$2, %r8d
+	movl	$1, %eax
+	testb	$1, 26+win(%rip)
+	cmovne	%eax, %r8d
+.Ldecrqm_reply:
+	leaq	32(%rsp), %rbx
+	movq	%rbx, %rdi
+	movl	$40, %esi
+	xorl	%eax, %eax
+	call	*snprintf@GOTPCREL(%rip)
+	movslq	%eax, %rsi
+	xorl	%edx, %edx
+	movq	%rbx, %rdi
+	call	ttywrite
 	jmp	.L1312
 .L1388:
 	movl	524+csiescseq(%rip), %edx
@@ -9856,7 +9900,7 @@ twrite:
 	.type	ttyread, @function
 ttyread:
 	pushq	%rbp
-	movl	$65536, %edx
+	movl	$16384, %edx
 	pushq	%rbx
 	leaq	buf.8(%rip), %rbp
 	leaq	-8(%rsp), %rsp
@@ -10544,6 +10588,39 @@ run:
 	comisd	%xmm0, %xmm4
 	ja	.L1737
 .L1746:
+	# Synchronized Output (Mode 2026, bit 18 = 0x40000): hold redraw up to 100ms until CSI ? 2026 l
+	testb	$4, 26+win(%rip)
+	je	.Lsync_ready
+	movq	96(%rsp), %rax
+	movq	104(%rsp), %rdx
+	cmpl	$0, 44(%rsp)
+	jne	.Lsync_check_elapsed
+	movq	%rax, 64(%rsp)
+	movq	%rdx, 72(%rsp)
+	movl	$1, 44(%rsp)
+	movl	$100, %eax
+	cvtsi2sdl	%eax, %xmm0
+	movsd	%xmm0, 24(%rsp)
+	jmp	.L1737
+.Lsync_check_elapsed:
+	subq	64(%rsp), %rax
+	imulq	$1000, %rax, %rax
+	cvtsi2sdq	%rax, %xmm2
+	subq	72(%rsp), %rdx
+	cvtsi2sdq	%rdx, %xmm0
+	divsd	.LC91(%rip), %xmm0
+	addsd	%xmm0, %xmm2
+	movl	$100, %eax
+	cvtsi2sdl	%eax, %xmm0
+	subsd	%xmm2, %xmm0
+	xorpd	%xmm1, %xmm1
+	comisd	%xmm1, %xmm0
+	jbe	.Lsync_expired
+	movsd	%xmm0, 24(%rsp)
+	jmp	.L1737
+.Lsync_expired:
+	andb	$-5, 26+win(%rip)
+.Lsync_ready:
 	movl	$16, %edi
 	call	tattrset
 	movq	.LC44(%rip), %rcx
@@ -12725,17 +12802,10 @@ main:
 	movl	8+xw(%rip), %eax        # colormap
 	movl	%eax, 48(%rsp)
 
-	# Write packet directly to ConnectionNumber(xw.dpy)
-	movq	xw(%rip), %rax
-	movl	16(%rax), %edi          # dpy->fd
-	movq	%rsp, %rsi              # buf
-	movl	$52, %edx               # count = 52 bytes
-	movl	$1, %eax                # SYS_write
-	syscall
-
-	# Synchronize Xlib sequence counter
-	movq	xw(%rip), %rax
-	incq	152(%rax)               # dpy->request++
+	# Write packet directly via flushed wire_send_buf
+	movq	%rsp, %rdi              # buf
+	movl	$52, %esi               # count = 52 bytes
+	call	wire_send_buf
 	addq	$64, %rsp
 .L2274:
 	leaq	96(%rsp), %rdx
@@ -12776,14 +12846,9 @@ main:
 	shll	$16, %edx
 	orl	%edx, %eax
 	movl	%eax, 16(%rsp)
-	movq	xw(%rip), %rax
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movq	%rsp, %rsi
-	movl	$20, %edx
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)               # dpy->request++
+	movq	%rsp, %rdi
+	movl	$20, %esi
+	call	wire_send_buf
 	addq	$24, %rsp
 	movslq	%ebx, %rdi
 	salq	$4, %rdi
@@ -12811,14 +12876,9 @@ main:
 	movl	%eax, 4(%rsp)           # window
 	movl	$16384, 8(%rsp)         # CWCursor (0x4000)
 	movl	%ebx, 12(%rsp)          # cursor XID
-	movq	xw(%rip), %rax
-	movl	16(%rax), %edi          # fd
-	movq	%rsp, %rsi
-	movl	$16, %edx
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)
+	movq	%rsp, %rdi
+	movl	$16, %esi
+	call	wire_send_buf
 	addq	$24, %rsp
 	leaq	64(%rsp), %rbp
 	movl	$-1, 72(%rsp)
@@ -12842,14 +12902,9 @@ main:
 	movw	%ax, 16(%rsp)
 	movzwl	12(%r12), %eax          # bg.blue
 	movw	%ax, 18(%rsp)
-	movq	xw(%rip), %rax
-	movl	16(%rax), %edi          # fd = dpy->fd
-	movq	%rsp, %rsi
-	movl	$20, %edx
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)
+	movq	%rsp, %rdi
+	movl	$20, %esi
+	call	wire_send_buf
 	addq	$24, %rsp
 	movq	xw(%rip), %rdi
 	xorl	%edx, %edx
@@ -13118,14 +13173,9 @@ main:
 	shll	$16, %edx
 	orl	%edx, %eax
 	movl	%eax, 12(%rsp)          # (y << 16) | x
-	movq	xw(%rip), %rax
-	movl	16(%rax), %edi
-	movq	%rsp, %rsi
-	movl	$16, %edx
-	movl	$1, %eax                # SYS_write
-	syscall
-	movq	xw(%rip), %rax
-	incq	152(%rax)
+	movq	%rsp, %rdi
+	movl	$16, %esi
+	call	wire_send_buf
 	addq	$24, %rsp
 	jmp	.L2274
 .L2333:
@@ -13417,9 +13467,9 @@ base64_digits.7:
 	.section	.bss.buf.8,"aw",@nobits
 	.align 32
 	.type	buf.8, @object
-	.size	buf.8, 65536
+	.size	buf.8, 16384
 buf.8:
-	.zero	65536
+	.zero	16384
 	.section	.bss.buflen.9,"aw",@nobits
 	.align 4
 	.type	buflen.9, @object
@@ -13571,7 +13621,7 @@ xw:
 	.size	dc, 248
 dc:
 	.zero	248
-	.section	.data.rel.ro.local.handler,"aw"
+	.section	.rodata.handler,"a",@progbits
 	.align 32
 	.type	handler, @object
 	.size	handler, 288
@@ -13905,7 +13955,7 @@ ascii_printable:
 	.string	"\033[24;6~"
 .LC325:
 	.string	"\033[24;3~"
-	.section	.data.rel.local.key,"aw"
+	.section	.rodata.key,"a",@progbits
 	.align 32
 	.type	key, @object
 	.size	key, 6688
@@ -15373,7 +15423,7 @@ key:
 	.byte	0
 	.byte	0
 	.zero	6
-	.section	.data.rel.local.shortcuts,"aw"
+	.section	.rodata.shortcuts,"a",@progbits
 	.align 32
 	.type	shortcuts, @object
 	.size	shortcuts, 640
@@ -15512,7 +15562,7 @@ shortcuts:
 	.string	"\031"
 .LC327:
 	.string	"\005"
-	.section	.data.rel.local.mshortcuts,"aw"
+	.section	.rodata.mshortcuts,"a",@progbits
 	.align 32
 	.type	mshortcuts, @object
 	.size	mshortcuts, 160
@@ -15610,7 +15660,7 @@ defaultfg:
 	.string	"#cccccc"
 .LC343:
 	.string	"#555555"
-	.section	.data.rel.ro.local.colorname,"aw"
+	.section	.rodata.colorname,"a",@progbits
 	.align 32
 	.type	colorname, @object
 	.size	colorname, 2080
