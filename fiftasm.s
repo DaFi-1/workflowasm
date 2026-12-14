@@ -12285,6 +12285,18 @@ kpress:
 	cmpq	$-1, %rdx
 	movl	80(%rbx), %r11d
 	je	.L2180
+	cmpq	$59, %rdx
+	jne	.Lctrl_semi_skip
+	movl	%r11d, %eax
+	andl	$12, %eax
+	cmpl	$4, %eax
+	jne	.Lctrl_semi_skip
+	leaq	.Lcsi_ctrl_semi(%rip), %rdi
+	movl	$7, %esi
+	movl	$1, %edx
+	call	ttywrite
+	jmp	.L2172
+.Lctrl_semi_skip:
 	cmpw	$-769, %dx
 	jbe	.L2181
 .L2180:
@@ -12417,6 +12429,8 @@ kpress:
 	call	*__stack_chk_fail@GOTPCREL(%rip)
 	.size	kpress, .-kpress
 	.section	.rodata.main.str1.1,"aMS",@progbits,1
+.Lcsi_ctrl_semi:
+	.ascii	"\033[59;5u"
 .LC123:
 	.string	"st"
 	.section	.rodata.main.str1.8,"aMS",@progbits,1
