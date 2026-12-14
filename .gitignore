@@ -1,0 +1,4 @@
+fiftasm
+fiwmasm
+*.o
+__pycache__/
