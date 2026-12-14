@@ -29,7 +29,7 @@ fiftasm: $(TERM_SRC)
 
 fiwmasm: $(WM_SRC)
 	$(AS) -64 -mx86-used-note=no $(WM_SRC) -o fiwmasm.o
-	$(LD) -N -s --build-id=none fiwmasm.o -o fiwmasm
+	$(LD) -s --build-id=none -z max-page-size=0x1000 -z noseparate-code fiwmasm.o -o fiwmasm
 	rm -f fiwmasm.o
 
 install: fiftasm fiwmasm
