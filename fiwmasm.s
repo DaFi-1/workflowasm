@@ -62,6 +62,8 @@
 .equ FLOAT_PCT_Q16,   39322         /* floating window size: 0.60 * 65536 */
 .equ BORDER_ACTIVE,   0x005577
 .equ BORDER_INACTIVE, 0x2D2D2D
+.equ BAR_ACTIVE_FG,   0xFFFFFF
+.equ BAR_INACTIVE_FG, 0x808080
 .equ BG_COLOR,        0x000000
 
 /* Wallpaper image path (applied on startup via `feh --no-fehbg --bg-fill`) */
@@ -435,6 +437,7 @@ handle_btn_press:
     mov [rip + drag_start_x], ecx
     mov [rip + drag_start_y], r8d
     mov qword ptr [rip + drag_last_coords], -1
+    mov qword ptr [rip + drag_node], 0
 
     /* Find window in active workspace BSP tree via O(1) global lookup */
     mov esi, edx
@@ -443,6 +446,7 @@ handle_btn_press:
     jz event_loop                       /* Not a managed window */
     cmp ecx, r14d
     jne event_loop                      /* Not in active workspace */
+    mov [rip + drag_node], rax
 
     /* Update focus to clicked window and paint active borders */
     mov rdi, rax
@@ -554,6 +558,17 @@ motion_emit:
     je event_loop                       /* Exact duplicate frame: skip syscall & Xorg repaint! */
     mov [rip + drag_last_coords], rax
 
+    /* Persist floating move/resize geometry in leaf node's unused child slots */
+    mov r10, [rip + drag_node]
+    test r10, r10
+    jz 1f
+    cmp r9d, 3
+    jne 2f
+    mov [r10 + NODE_FIRST], rax
+    jmp 1f
+2:  mov [r10 + NODE_SECOND], rax
+1:
+
     /* Precalculate 64-bit header + win_id */
     mov r8, rdx
     shl r8, 32
@@ -572,6 +587,7 @@ motion_emit:
 
 handle_btn_release:
     mov dword ptr [rip + drag_win], 0
+    mov qword ptr [rip + drag_node], 0
     mov qword ptr [rip + drag_last_coords], -1
     jmp event_loop
 
@@ -768,6 +784,10 @@ key_hjkl_disp:
     mov cl, [r12 + NODE_FLAGS]
     mov [rbx + NODE_FLAGS], cl
     mov [r12 + NODE_FLAGS], al
+    movdqu xmm0, [rbx + NODE_FIRST]
+    movdqu xmm1, [r12 + NODE_FIRST]
+    movdqu [rbx + NODE_FIRST], xmm1
+    movdqu [r12 + NODE_FIRST], xmm0
     mov [rip + warp_win], r8d   /* arrange will record the moved window's new center */
     mov dword ptr [rip + warp_x], -1
 
@@ -975,6 +995,7 @@ toggle_win_presentation:
     mov byte ptr [rax + NODE_FLAGS], 0  /* same mode again: back to tiled */
     jmp win_restore_layout
 1:  mov [rax + NODE_FLAGS], r10b
+    mov r11, rax                /* preserve leaf node across get_mon_for_ws */
 
     /* Set presentation on target monitor */
     mov edi, r14d
@@ -998,6 +1019,7 @@ do_floating_calc:
     psrld xmm3, 1               /* xmm3 = [(mon_w - fw) >> 1, (mon_h - fh) >> 1, ...] */
     paddd xmm0, xmm3            /* low 64b of xmm0 = [fx, fy] */
     movlhps xmm0, xmm1          /* xmm0 = [fx, fy, fw, fh] */
+    movdqu [r11 + NODE_FIRST], xmm0
     mov eax, BORDER_PX             /* border_width */
 
 /*
@@ -1040,16 +1062,29 @@ present_window_core:
  * Re-presents a fullscreen/floating window (used when returning to a workspace).
  */
 emit_flagged_win:
+    test cl, 1
+    jnz efw_fullscreen
+    cmp dword ptr [r11 + NODE_SECOND], 0
+    jle efw_calc_float
+    cmp dword ptr [r11 + NODE_SECOND + 4], 0
+    jle efw_calc_float
+    movdqu xmm0, [r11 + NODE_FIRST]
+    mov eax, BORDER_PX
+    jmp present_window_core
+efw_fullscreen:
     push rdx
-    push rcx
     call get_mon_for_ws
-    pop rcx
     pop rdx
     shl eax, 4
     movdqa xmm0, [mon_geom + rax]
     xor eax, eax
-    test cl, 1
-    jnz present_window_core
+    jmp present_window_core
+efw_calc_float:
+    push rdx
+    call get_mon_for_ws
+    pop rdx
+    shl eax, 4
+    movdqa xmm0, [mon_geom + rax]
     mov eax, FLOAT_PCT_Q16
     movd xmm2, eax
     pshufd xmm2, xmm2, 0
@@ -1060,7 +1095,8 @@ emit_flagged_win:
     psrld xmm3, 1
     paddd xmm0, xmm3
     movlhps xmm0, xmm1
-    mov eax, 1
+    movdqu [r11 + NODE_FIRST], xmm0
+    mov eax, BORDER_PX
     jmp present_window_core
 
 /*
@@ -1551,8 +1587,8 @@ create_bar_loop:
 create_bar_done:
 
     /* 3. Pre-create 2 static GCs for X_ImageText8:
-       - bar_gc + 0: active workspace digit GC (fg = 0xc2c2b0, bg = #000000)
-       - bar_gc + 1: inactive workspace digit GC (fg = 0x685742, bg = #000000)
+       - bar_gc + 0: active workspace digit GC (fg = BAR_ACTIVE_FG, bg = #000000)
+       - bar_gc + 1: inactive workspace digit GC (fg = BAR_INACTIVE_FG, bg = #000000)
      */
     mov ecx, [rip + bar_gc]
     mov edx, [rip + bar_win + 0]
@@ -1566,7 +1602,7 @@ create_bar_done:
     or rax, (6 << 16) | 55
     mov [r15 + 0], rax
     mov [r15 + 8], rsi
-    mov qword ptr [r15 + 16], 0xc2c2b0          /* fg = active cream/gold, bg = 0 */
+    mov qword ptr [r15 + 16], BAR_ACTIVE_FG     /* fg = active white (#FFFFFF), bg = 0 */
 
     /* GC 1: Inactive text + background cell (24 bytes) */
     inc ecx
@@ -1575,7 +1611,7 @@ create_bar_done:
     or rax, (6 << 16) | 55
     mov [r15 + 24], rax
     mov [r15 + 32], rsi
-    mov qword ptr [r15 + 40], 0x685742          /* fg = inactive brown/gray, bg = 0 */
+    mov qword ptr [r15 + 40], BAR_INACTIVE_FG   /* fg = inactive gray (#808080), bg = 0 */
 
     /* 4. SelectInput and set background color on root window (20 bytes) */
     mov eax, [rip + root_win]
@@ -2818,6 +2854,7 @@ free_node_head: .quad 0         /* O(1) recycled BSP node free-list head */
 win_mru_node:   .quad 0
 win_hash_tab:   .space 512      /* 32 entries * 16 bytes (win_id, pad, node_ptr) */
 drag_last_coords: .quad 0       /* Last rendered (Y<<32)|X or (H<<32)|W for Zero-Delta filtering */
+drag_node:        .quad 0       /* Leaf node pointer of window being dragged */
 env_buf:        .space 152      /* Up to 18 env vars + DISPLAY=:0 + NULL for TTY login */
 
 last_focused_win: .long 0       /* Last window with active border (for de-focus) */

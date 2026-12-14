@@ -30,13 +30,18 @@ xdotool key alt+shift+f; sleep 0.4
 FLOAT=$(geom)
 if [ "$FLOAT" = "$TILED" ]; then echo "  [FAIL] Alt+Shift+f nao alterou a geometria ($FLOAT)"; exit 1; fi
 
+# Move a janela flutuante com Alt+arrasto e verifica se a posicao persiste ao trocar de workspace
+xdotool mousemove 400 300 keydown alt mousedown 1 mousemove 480 360 mouseup 1 keyup alt; sleep 0.4
+MOVED=$(geom)
+if [ "$MOVED" = "$FLOAT" ]; then echo "  [FAIL] Alt+arrasto nao moveu a janela flutuante ($MOVED)"; exit 1; fi
+
 xdotool key alt+2; sleep 0.4
 xdotool key alt+1; sleep 0.5
 BACK=$(geom)
-if [ "$BACK" = "$FLOAT" ]; then
-    echo "  [PASS] Janela flutuante manteve geometria apos trocar de workspace ($BACK)"
+if [ "$BACK" = "$MOVED" ]; then
+    echo "  [PASS] Janela flutuante manteve posicao e tamanho apos trocar de workspace ($BACK)"
 else
-    echo "  [FAIL] Janela perdeu o float: antes='$FLOAT' depois='$BACK'"
+    echo "  [FAIL] Janela perdeu posicao flutuante: antes='$MOVED' depois='$BACK'"
     exit 1
 fi
 
