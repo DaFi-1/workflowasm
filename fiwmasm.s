@@ -72,31 +72,48 @@
 .endm
 
 /*
- * Compact Node Structure (32 bytes aligned - 50% smaller!):
- * offset 0:  dword client_win (if leaf) OR 0 (if internal split node) [4 bytes]
- * offset 4:  byte  packed_info: (ws_idx << 1) | split_type            [1 byte]
+ * Ultra-Compact Node Structure (16 bytes aligned - 4 nodes per L1 cache line!):
+ * offset 0:  dword client_win (if leaf) OR 0 (if internal split / free node) [4 bytes]
+ * offset 4:  byte  packed_info: (history << 7) | (ws_idx << 1) | split_type  [1 byte]
  *                  - bit 0:    split_type (0 = vertical, 1 = horizontal)
  *                  - bits 1-4: ws_idx (0..8)
- * offset 5:  byte  presentation flags (per window): 0 = tiled, 1 = fullscreen, 32 = floating
- * offset 6:  bytes pad                                                [2 bytes]
- * offset 8:  qword first_child (pointer)                              [8 bytes]
- * offset 16: qword second_child (pointer)                             [8 bytes]
- * offset 24: qword parent (pointer)                                   [8 bytes]
+ *                  - bit 7:    last-focused child history (0 = first, 1 = second)
+ * offset 5:  byte  flags (per window):                                       [1 byte]
+ *                  - bit 0 (1):  fullscreen
+ *                  - bit 1 (2):  on_screen (cached geometry active on display)
+ *                  - bit 2 (4):  wm_del_known (WM_PROTOCOLS cached)
+ *                  - bit 3 (8):  wm_del_yes (supports WM_DELETE_WINDOW)
+ *                  - bit 5 (32): floating
+ * offset 6:  byte  parent (1-based index 1..64, 0 = NULL)                    [1 byte]
+ * offset 7:  byte  first_child / free_next (1-based index 1..64, 0 = NULL)   [1 byte]
+ * offset 8:  union {                                                         [8 bytes]
+ *              byte  second_child (internal split node, 1..64)
+ *              int16 geom[4]      (leaf cached [x, y, w, h] packed for X11)
+ *            }
  *
  * Bit-Packed Hardware State Register ebp (Zero RAM!):
- * - bit 0:     (unused: fullscreen is now per window, see NODE_FLAGS)
- * - bits 1-2:  next_split_sel (0 = auto, 1 = Vertical, 2 = Horizontal)
- * - bit 3:     is_dual_mon    (0 = 1 monitor, 1 = 2 monitors)
- * - bit 4:     disp_found     (0 = no DISPLAY in env, 1 = found)
- * - bits 8-16: ws_dirty_mask  (bit 8+ws = 1 when workspace layout changed and needs arrange)
+ * - bit 0:      (unused: fullscreen is per window in NODE_FLAGS)
+ * - bits 1-2:   next_split_sel (0 = auto, 1 = Vertical, 2 = Horizontal)
+ * - bit 3:      is_dual_mon    (0 = 1 monitor, 1 = 2 monitors)
+ * - bit 4:      disp_found     (0 = no DISPLAY in env, 1 = found)
+ * - bits 8-16:  ws_dirty_mask  (bit 8+ws = 1 when workspace layout changed)
+ * - bits 17-25: ws_flagged_mask (bit 17+ws = 1 when workspace may hold float/fullscreen)
  */
 .equ NODE_WIN,     0
 .equ NODE_INFO,    4
 .equ NODE_FLAGS,   5
-.equ NODE_FIRST,   8
-.equ NODE_SECOND,  16
-.equ NODE_PARENT,  24
-.equ NODE_SIZE,    32
+.equ NODE_PARENT,  6
+.equ NODE_FIRST,   7
+.equ NODE_SECOND,  8
+.equ NODE_GEOM,    8
+.equ NODE_SIZE,    16
+
+.equ FLAG_FULLSCREEN, 1
+.equ FLAG_ONSCREEN,   2
+.equ FLAG_DEL_KNOWN,  4
+.equ FLAG_DEL_YES,    8
+.equ FLAG_FLOATING,   32
+.equ FLAG_PRESENT,    33
 
 .text
 _start:
@@ -160,13 +177,19 @@ inspect_kept_env:
     mov [rbx], rdx
     add rbx, 8
 
-    cmp dword ptr [rdx], 0x48544150 /* "PATH" */
-    jne 1f
     cmp byte ptr [rdx + 4], '='
+    jne 2f
+    cmp dword ptr [rdx], 0x48544150 /* "PATH" */
     jne 1f
     lea rax, [rdx + 5]
     mov [rip + saved_path], rax
-1:
+    jmp find_display
+1:  cmp dword ptr [rdx], 0x454d4f48 /* "HOME" */
+    jne 2f
+    lea rax, [rdx + 5]
+    mov [rip + saved_home], rax
+    jmp find_display
+2:
     cmp [rdx], r11
     jne find_display
 
@@ -383,11 +406,11 @@ event_loop:
     /* Coalesced I/O Flush: send all pending X11 commands before blocking on sys_read */
     call flush_out_buf
 
-    /* Buffer is empty, read next chunk of events (up to 12 events = 384 bytes) */
+    /* Buffer is empty, read next chunk of events (up to 16 events = 512 bytes) */
     xor eax, eax                /* SYS_READ = 0 (2 bytes!) */
     mov edi, r13d
     mov esi, offset event_queue
-    mov edx, 384
+    mov edx, 512
     syscall
 
     test eax, eax
@@ -398,8 +421,8 @@ event_loop:
     mov [rip + ev_q_tail], eax
 
 ev_pop_buffered:
-    /* Capacity safety check: flush if out_buf > 512 bytes to guarantee >=256 B headroom */
-    cmp r15d, offset out_buf + 512
+    /* Capacity safety check: flush if out_buf > 1520 bytes to guarantee >=160 B headroom */
+    cmp r15d, offset out_buf + 1520
     jb 1f
     push rcx
     call flush_out_buf
@@ -456,13 +479,15 @@ handle_config_req:
     jz event_loop
     cmp ecx, r14d
     jne event_loop
-    /* Re-send geometry ONLY to the requesting window: other clients are not woken
-       by redundant synthetic ConfigureNotify (apps like Brave/Steam spam requests). */
-    mov eax, [rax + NODE_WIN]
-    mov [rip + arrange_only], eax
-    mov edi, r14d
-    call bsp_arrange_ws_buf
-    mov dword ptr [rip + arrange_only], 0
+    /* O(1) ICCCM §4.1.5 response directly from cached leaf NODE_GEOM:
+       zero BSP tree walk, zero redundant ConfigureWindow, zero neighbor wakeups! */
+    mov edx, [rax + NODE_WIN]
+    mov r9, [rax + NODE_GEOM]
+    mov ecx, BORDER_PX
+    xor esi, esi
+    test byte ptr [rax + NODE_FLAGS], FLAG_FULLSCREEN
+    cmovnz ecx, esi
+    call emit_synth_configure_notify
     jmp event_loop
 
 handle_btn_press:
@@ -487,13 +512,13 @@ handle_btn_press:
     movzx eax, byte ptr [rsi + 1]       /* button */
 
     /* Save initial click coordinates (drag_win armed only for floating leaves) */
-    mov dword ptr [rip + drag_win], 0
-    mov qword ptr [rip + drag_node], 0
+    mov qword ptr [rip + drag_win], 0   /* clears drag_win + adjacent drag_node */
     mov [rip + drag_btn], eax
-    mov [rip + drag_off_x], ecx
-    mov [rip + drag_off_y], r8d
-    mov [rip + drag_start_x], ecx
-    mov [rip + drag_start_y], r8d
+    shl r8, 32
+    mov ecx, ecx
+    or rcx, r8
+    mov [rip + drag_off_x], rcx         /* stores drag_off_x + drag_off_y */
+    mov [rip + drag_start_x], rcx       /* stores drag_start_x + drag_start_y */
     mov qword ptr [rip + drag_last_coords], -1
 
     /* Find window in active workspace BSP tree via O(1) global lookup */
@@ -515,12 +540,12 @@ handle_btn_press:
     pop rdx
     pop r10
 
-    /* Block mouse drag/resize on tiled/fullscreen windows (only floating NODE_FLAGS == 32) */
-    cmp byte ptr [r10 + NODE_FLAGS], 32
-    jne event_loop
+    /* Block mouse drag/resize on tiled/fullscreen windows (only floating FLAG_FLOATING) */
+    test byte ptr [r10 + NODE_FLAGS], FLAG_FLOATING
+    jz event_loop
 
     mov [rip + drag_win], edx
-    mov [rip + drag_node], r10
+    mov [rip + drag_node], r10d
 
     /* X_RaiseWindow (ConfigureWindow, stack mode = Above) (16 bytes, batched!) */
     mov rax, rdx
@@ -530,15 +555,13 @@ handle_btn_press:
     mov qword ptr [r15 + 8], 64         /* CWStackMode = Above */
     add r15, 16
 
-    /* Read cached [x, y, w, h] directly from leaf node (zero X_GetGeometry round-trip!) */
-    mov eax, [r10 + NODE_FIRST]         /* win_x */
-    sub [rip + drag_off_x], eax
-    mov eax, [r10 + NODE_FIRST + 4]     /* win_y */
-    sub [rip + drag_off_y], eax
-    mov eax, [r10 + NODE_SECOND]        /* width */
-    mov [rip + drag_orig_w], eax
-    mov eax, [r10 + NODE_SECOND + 4]    /* height */
-    mov [rip + drag_orig_h], eax
+    /* Unpack cached int16 [x, y, w, h] -> int32 xmm0; subtract [x, y] from drag_off and store [w, h] */
+    movq xmm1, [r10 + NODE_GEOM]
+    call unpack_i16x4
+    movq xmm1, [rip + drag_off_x]
+    psubd xmm1, xmm0
+    movq [rip + drag_off_x], xmm1
+    movhps [rip + drag_orig_w], xmm0
 
     jmp event_loop
 
@@ -607,15 +630,17 @@ motion_emit:
     je event_loop                       /* Exact duplicate frame: skip syscall & Xorg repaint! */
     mov [rip + drag_last_coords], rax
 
-    /* Persist floating move/resize geometry in leaf node's unused child slots */
-    mov r10, [rip + drag_node]
-    test r10, r10
+    /* Persist floating move/resize int16 geometry in leaf node's NODE_GEOM */
+    mov r10d, [rip + drag_node]
+    test r10d, r10d
     jz 1f
+    mov r11, rax
+    shr r11, 32
     cmp r9d, 3
-    jne 2f
-    mov [r10 + NODE_FIRST], rax
-    jmp 1f
-2:  mov [r10 + NODE_SECOND], rax
+    je 2f
+    add r10, 4
+2:  mov [r10 + NODE_GEOM + 0], ax
+    mov [r10 + NODE_GEOM + 2], r11w
 1:
 
     /* Precalculate 64-bit header + win_id */
@@ -635,8 +660,7 @@ motion_emit:
     jmp event_loop
 
 handle_btn_release:
-    mov dword ptr [rip + drag_win], 0
-    mov qword ptr [rip + drag_node], 0
+    mov qword ptr [rip + drag_win], 0   /* clears drag_win + adjacent drag_node */
     mov qword ptr [rip + drag_last_coords], -1
     jmp event_loop
 
@@ -665,7 +689,7 @@ handle_enter:
     jne event_loop              /* Window not in active workspace */
 
     /* Check if already focused */
-    cmp rax, [bsp_focuses + 8*r14]
+    cmp eax, [bsp_focuses + 4*r14]
     je event_loop               /* Already focused */
 
     /* Update focus */
@@ -829,14 +853,16 @@ key_hjkl_disp:
     mov r9d, [r12 + NODE_WIN]   /* r9d = neighbor window */
     mov [rbx + NODE_WIN], r9d
     mov [r12 + NODE_WIN], r8d   /* r12 now holds the active window */
-    mov al, [rbx + NODE_FLAGS]  /* presentation flags travel with the window */
+    mov al, [rbx + NODE_FLAGS]  /* presentation & cached flags travel with window */
     mov cl, [r12 + NODE_FLAGS]
+    and al, ~FLAG_ONSCREEN      /* force both swapped leaves to re-emit & record warp */
+    and cl, ~FLAG_ONSCREEN
     mov [rbx + NODE_FLAGS], cl
     mov [r12 + NODE_FLAGS], al
-    movdqu xmm0, [rbx + NODE_FIRST]
-    movdqu xmm1, [r12 + NODE_FIRST]
-    movdqu [rbx + NODE_FIRST], xmm1
-    movdqu [r12 + NODE_FIRST], xmm0
+    mov rax, [rbx + NODE_GEOM]
+    mov rcx, [r12 + NODE_GEOM]
+    mov [rbx + NODE_GEOM], rcx
+    mov [r12 + NODE_GEOM], rax
     mov [rip + warp_win], r8d   /* arrange will record the moved window's new center */
     mov dword ptr [rip + warp_x], -1
 
@@ -897,7 +923,8 @@ ws_cycle_done:
 
 key_menu:
     mov byte ptr [rip + menu_pending], 1
-    mov esi, offset cmd_menu
+    push 1
+    pop rsi                     /* rsi = 1: direct execve menu (zero /bin/sh!) */
     call spawn_cmd
     jmp event_loop
 
@@ -920,19 +947,25 @@ key_kill:
 
 1:  call get_active_leaf
     jz event_loop
+    mov r12, rax                /* r12 = leaf node */
 
     /* rdx is window ID */
     cmp edx, [rip + last_kill_win]
     je force_kill_client
 
-    /*
-     * Check if client supports WM_DELETE_WINDOW via GetProperty(WM_PROTOCOLS).
-     * If it supports WM_DELETE_WINDOW, send polite ClientMessage.
-     * If not, force-kill immediately!
-     */
     mov [rip + last_kill_win], edx
 
-    /* Prepare GetProperty(window = edx, property = atom_wm_proto) (24 bytes) */
+    /* Fast path: WM_DELETE_WINDOW capability already cached in NODE_FLAGS! */
+    test byte ptr [r12 + NODE_FLAGS], FLAG_DEL_KNOWN
+    jz 2f
+    test byte ptr [r12 + NODE_FLAGS], FLAG_DEL_YES
+    jnz send_delete_msg
+    jmp force_kill_client
+2:
+    /*
+     * Query WM_PROTOCOLS once and cache result in NODE_FLAGS.
+     * Read exact 32-byte X11 packets so intermediate events are preserved in event_queue!
+     */
     mov rax, rdx
     shl rax, 32
     or rax, (6 << 16) | 20          /* Opcode 20 (GetProperty), len 6 words = 24 B */
@@ -946,36 +979,56 @@ key_kill:
     call flush_out_buf
 
 read_proto_reply:
-    mov edi, r13d
+    /* Read exact 32-byte X11 header/event */
     mov esi, offset in_buf
-    mov edx, 64
-    xor eax, eax                    /* SYS_READ */
-    syscall
-    test eax, eax
+    push 32
+    pop rdx
+    call read_exact
     jle force_kill_client
 
-    cmp byte ptr [rip + in_buf], 1  /* Success reply? */
-    je 1f
-    cmp byte ptr [rip + in_buf], 0  /* Error reply? */
-    je force_kill_client
+    movzx eax, byte ptr [rip + in_buf]
+    cmp al, 1                       /* Success reply? */
+    je proto_got_reply
+    test al, al                     /* Error reply? */
+    jz proto_mark_no
+
+    /* Intermediate X11 event: preserve in event_queue instead of dropping! */
+    mov ecx, [rip + ev_q_tail]
+    cmp ecx, 512 - 32
+    jg read_proto_reply
+    lea rdi, [event_queue + rcx]
+    movdqu xmm0, [rip + in_buf]
+    movdqu xmm1, [rip + in_buf + 16]
+    movdqu [rdi], xmm0
+    movdqu [rdi + 16], xmm1
+    add dword ptr [rip + ev_q_tail], 32
     jmp read_proto_reply
-1:
 
-    mov ecx, [rip + in_buf + 16]   /* length of value (in 32-bit atoms) */
+proto_got_reply:
+    /* Read exact extra reply bytes (reply_len * 4) so X11 stream stays aligned */
+    mov edx, [rip + in_buf + 4]
+    shl edx, 2
+    jz proto_mark_no
+    mov esi, offset in_buf + 32
+    call read_exact
+    jle force_kill_client
+
+    mov ecx, [rip + in_buf + 16]    /* length of value (in 32-bit atoms) */
     test ecx, ecx
-    jz force_kill_client
+    jz proto_mark_no
 
-    /* Scan up to 8 atoms for atom_wm_del */
+    /* Scan atoms for atom_wm_del */
     mov r8d, [rip + atom_wm_del]
-    lea rsi, [rip + in_buf + 32]
+    mov esi, offset in_buf + 32
 check_proto_loop:
-    mov eax, [rsi]
-    add rsi, 4
+    lodsd
     cmp eax, r8d
-    je send_delete_msg
+    je proto_mark_yes
     dec ecx
     jnz check_proto_loop
 
+proto_mark_no:
+    or byte ptr [r12 + NODE_FLAGS], FLAG_DEL_KNOWN
 force_kill_client:
     mov edx, [rip + last_kill_win]
     mov dword ptr [rip + last_kill_win], 0
@@ -988,9 +1041,10 @@ force_kill_client:
     or rcx, (2 << 16) | 113         /* Opcode 113: X_KillClient */
     mov [r15 + 8], rcx
     add r15, 16
-    call flush_out_buf
     jmp event_loop
 
+proto_mark_yes:
+    or byte ptr [r12 + NODE_FLAGS], FLAG_DEL_KNOWN | FLAG_DEL_YES
 send_delete_msg:
     mov edx, [rip + last_kill_win]
     mov rax, rdx
@@ -1011,7 +1065,6 @@ send_delete_msg:
     mov eax, [rip + atom_wm_del]
     mov [r15 + 24], eax
     add r15, 44
-    call flush_out_buf
     jmp event_loop
 
 /*
@@ -1019,33 +1072,34 @@ send_delete_msg:
  * Unified Fullscreen & Floating Mode Pipeline (Zero Stack, 128-bit SIMD Serializer)
  */
 key_floating:
-    mov r10d, 32                /* bit 5: is_floating */
+    mov r10d, FLAG_FLOATING
 
 toggle_win_presentation:
     call get_active_leaf
     jz event_loop
 
     /* Per-window presentation flag stored in the BSP leaf (NODE_FLAGS) */
-    cmp [rax + NODE_FLAGS], r10b
+    mov cl, [rax + NODE_FLAGS]
+    and cl, FLAG_PRESENT
+    cmp cl, r10b
     jne 1f
-    mov byte ptr [rax + NODE_FLAGS], 0  /* same mode again: back to tiled */
+    and byte ptr [rax + NODE_FLAGS], ~(FLAG_PRESENT | FLAG_ONSCREEN)
     jmp win_restore_layout
-1:  mov [rax + NODE_FLAGS], r10b
+1:  and byte ptr [rax + NODE_FLAGS], ~FLAG_PRESENT
+    or [rax + NODE_FLAGS], r10b
+    lea ecx, [r14 + 17]
+    bts ebp, ecx                /* mark ws_flagged_mask for active workspace */
     mov r11, rax                /* preserve leaf node across get_mon_for_ws */
-
-    /* Set presentation on target monitor */
     mov edi, r14d
-    call get_mon_for_ws         /* eax = monitor index */
-    shl eax, 4                  /* 16 bytes per monitor */
-    movdqa xmm0, [mon_geom + rax]
+    mov ecx, r10d
+    call efw_compute_present
+    jmp event_loop
 
-    xor eax, eax                /* border_width = 0 (fullscreen) */
-    test r10b, 1                /* Fullscreen? */
-    jnz present_window_simd
-
-do_floating_calc:
-    /* Vectorized SSE2 Floating: 60% dimensions [fw, fh] centered at [fx, fy] */
-    mov eax, FLOAT_PCT_Q16              /* 0.60 * 65536 */
+/*
+ * calc_float_rect(xmm0 = mon_geom [x, y, w, h]) -> xmm0 = 60% centered [fx, fy, fw, fh]
+ */
+calc_float_rect:
+    mov eax, FLOAT_PCT_Q16      /* 0.60 * 65536 */
     movd xmm2, eax
     pshufd xmm2, xmm2, 0        /* xmm2 = [39322, 39322, 39322, 39322] */
     pshufd xmm1, xmm0, 0xEE     /* xmm1 = [mon_w, mon_h, mon_w, mon_h] */
@@ -1055,16 +1109,29 @@ do_floating_calc:
     psrld xmm3, 1               /* xmm3 = [(mon_w - fw) >> 1, (mon_h - fh) >> 1, ...] */
     paddd xmm0, xmm3            /* low 64b of xmm0 = [fx, fy] */
     movlhps xmm0, xmm1          /* xmm0 = [fx, fy, fw, fh] */
-    mov eax, BORDER_PX             /* border_width */
+    ret
 
 /*
- * present_window_simd(edx = win_id, r11 = leaf_node, xmm0 = [x, y, w, h], eax = border_width, r15 = write cursor)
- * Emits unified atomic 36-byte ConfigureWindow packet (geometry, border, and stack_mode Above)
+ * emit_synth_configure_notify(edx = win_id, r9 = packed int16 [x,y,w,h], ecx = border_width, r15 = cursor)
+ * Emits 44-byte ICCCM Synthetic ConfigureNotify via X_SendEvent (Opcode 25).
  */
-present_window_simd:
-    movdqu [r11 + NODE_FIRST], xmm0
-    call present_window_core
-    jmp event_loop
+emit_synth_configure_notify:
+    call flush_if_full
+    mov r8, rdx
+    shl r8, 32
+    or r8, (11 << 16) | 25      /* Opcode 25: X_SendEvent (len=11 words) */
+    mov [r15 + 0], r8
+    mov rax, (22 << 32) | 0x00020000
+    mov [r15 + 8], rax          /* event_mask = StructureNotifyMask, type = 22 */
+    mov r8, rdx
+    shl r8, 32
+    or r8, rdx
+    mov [r15 + 16], r8          /* event = win_id, window = win_id */
+    mov dword ptr [r15 + 24], 0 /* aboveSibling = None (0) */
+    mov [r15 + 28], r9          /* int16 [x, y, width, height] */
+    mov [r15 + 36], rcx         /* border_width, override = 0, pad = 0 */
+    add r15, 44
+    ret
 
 present_window_core:
     push rax
@@ -1077,91 +1144,78 @@ present_window_core:
     mov dword ptr [r15 + 8], 0x5f /* CWX | CWY | CWWidth | CWHeight | CWBorderWidth | CWStackMode */
     movdqu [r15 + 12], xmm0     /* SIMD 128-bit store: [x, y, w, h] written all at once! */
     mov [r15 + 28], rax         /* 64-bit store: border_width (eax) and stack_mode Above (0) */
-
-    /* ICCCM Synthetic ConfigureNotify via X_SendEvent (44 bytes) */
-    mov r8, rdx
-    shl r8, 32
-    or r8, (11 << 16) | 25      /* Opcode 25: X_SendEvent (len=11 words) */
-    mov [r15 + 36], r8
-    mov rcx, (22 << 32) | 0x00020000
-    mov [r15 + 44], rcx
-    mov r8, rdx
-    shl r8, 32
-    or r8, rdx
-    mov [r15 + 52], r8
-    mov dword ptr [r15 + 60], 0 /* aboveSibling = None (0) */
+    add r15, 36
     packssdw xmm0, xmm0
-    movq [r15 + 64], xmm0       /* x, y, width, height */
-    mov [r15 + 72], rax         /* border_width (0 or 1), override = 0, pad = 0 */
-    add r15, 80
-    ret
+    movq r9, xmm0
+    mov ecx, eax
+    jmp emit_synth_configure_notify
 
 /*
- * emit_flagged_win(edx = win_id, ecx = flags, edi = ws_idx, r15 = cursor)
- * Re-presents a fullscreen/floating window (used when returning to a workspace).
+ * emit_flagged_win(edx = win_id, ecx = flags, edi = ws_idx, r11 = leaf_ptr, r15 = cursor)
+ * Re-presents a fullscreen/floating window (uses cached NODE_GEOM if floating and valid).
  */
 emit_flagged_win:
-    test cl, 1
-    jnz efw_fullscreen
-    cmp dword ptr [r11 + NODE_SECOND], 0
-    jle efw_calc_float
-    cmp dword ptr [r11 + NODE_SECOND + 4], 0
-    jle efw_calc_float
-    movdqu xmm0, [r11 + NODE_FIRST]
+    test cl, FLAG_FULLSCREEN
+    jnz efw_compute_present
+    cmp word ptr [r11 + NODE_GEOM + 4], 0
+    jle efw_compute_present
+    cmp word ptr [r11 + NODE_GEOM + 6], 0
+    jle efw_compute_present
+    or byte ptr [r11 + NODE_FLAGS], FLAG_ONSCREEN
+    /* Unpack cached int16 [x, y, w, h] -> int32 xmm0 */
+    movq xmm1, [r11 + NODE_GEOM]
+    call unpack_i16x4
     mov eax, BORDER_PX
     jmp present_window_core
-efw_fullscreen:
+
+efw_compute_present:
+    push rcx
     push rdx
     call get_mon_for_ws
     pop rdx
+    pop rcx
     shl eax, 4
     movdqa xmm0, [mon_geom + rax]
-    movdqu [r11 + NODE_FIRST], xmm0
-    xor eax, eax
-    jmp present_window_core
-efw_calc_float:
-    push rdx
-    call get_mon_for_ws
-    pop rdx
-    shl eax, 4
-    movdqa xmm0, [mon_geom + rax]
-    mov eax, FLOAT_PCT_Q16
-    movd xmm2, eax
-    pshufd xmm2, xmm2, 0
-    pshufd xmm1, xmm0, 0xEE
-    movdqa xmm3, xmm1
-    pmulhuw xmm1, xmm2
-    psubd xmm3, xmm1
-    psrld xmm3, 1
-    paddd xmm0, xmm3
-    movlhps xmm0, xmm1
-    movdqu [r11 + NODE_FIRST], xmm0
+    xor eax, eax                /* border_width = 0 (fullscreen) */
+    test cl, FLAG_FULLSCREEN
+    jnz 1f
+    call calc_float_rect
     mov eax, BORDER_PX
+1:  movdqa xmm1, xmm0
+    packssdw xmm1, xmm1
+    movq [r11 + NODE_GEOM], xmm1
+    or byte ptr [r11 + NODE_FLAGS], FLAG_ONSCREEN
     jmp present_window_core
 
 /*
  * present_ws_flagged(edi = ws_idx, r15 = cursor)
- * Scans node_pool for fullscreen/floating leaves of ws_idx and re-presents them.
+ * O(1) gated by ws_flagged_mask (ebp bits 17..25); scans 16-byte node_pool only when needed.
  */
 present_ws_flagged:
+    lea ecx, [rdi + 17]
+    bt ebp, ecx
+    jnc pwf_done                /* O(1) Fast Path: no floating/fullscreen windows on this WS */
+    mov r9d, edi
     mov r8d, [rip + node_idx]
     test r8d, r8d
-    jz pwf_done
-    mov r9d, edi
+    jz pwf_clear_bit
+    xor esi, esi                /* found_flagged counter */
     mov r11d, offset node_pool
 pwf_loop:
     mov edx, [r11 + NODE_WIN]
     test edx, edx
     jz pwf_next
     movzx ecx, byte ptr [r11 + NODE_FLAGS]
-    test ecx, ecx
+    test cl, FLAG_PRESENT
     jz pwf_next
     movzx eax, byte ptr [r11 + NODE_INFO]
     shr eax, 1
     and eax, 0xF
     cmp eax, r9d
     jne pwf_next
+    inc esi
     mov edi, r9d
+    push rsi
     push r8
     push r9
     push r11
@@ -1169,16 +1223,23 @@ pwf_loop:
     pop r11
     pop r9
     pop r8
+    pop rsi
 pwf_next:
-    add r11, 32
+    add r11, NODE_SIZE
     dec r8d
     jnz pwf_loop
+    test esi, esi
+    jnz pwf_done
+pwf_clear_bit:
+    lea ecx, [r9 + 17]
+    btr ebp, ecx                /* auto-clear stale ws_flagged_mask bit */
 pwf_done:
     ret
 
 win_restore_layout:
     call get_active_leaf
     jz 1f
+    and byte ptr [rax + NODE_FLAGS], ~FLAG_ONSCREEN
     mov [rip + warp_win], edx
 1:
     mov dword ptr [rip + warp_x], -1
@@ -1201,20 +1262,60 @@ emit_warp_pointer:
     and eax, 0xFFFF
     or eax, edx
     mov [r15 + 20], eax         /* dst_x, dst_y */
-    mov dword ptr [r15 + 0], (6 << 16) | 41   /* Opcode 41: X_WarpPointer, 6 words */
-    mov dword ptr [r15 + 4], 0                /* src_window = None */
+    mov qword ptr [r15 + 0], (6 << 16) | 41   /* Opcode 41: X_WarpPointer, 6 words + src_window=0 */
     mov eax, [rip + root_win]
     mov [r15 + 8], eax                        /* dst_window = root */
     mov qword ptr [r15 + 12], 0               /* src_x, src_y, src_w, src_h = 0 */
     add r15, 24
 1:  ret
 
+/* unpack_i16x4(xmm1 = 4x int16) -> xmm0 = 4x int32 */
+unpack_i16x4:
+    pxor xmm0, xmm0
+    punpcklwd xmm0, xmm1
+    psrad xmm0, 16
+    ret
+
+/*
+ * read_exact(rsi = buf, edx = count) -> eax > 0 on full read, <= 0 on EOF/err
+ * Clobbers: eax, rdi, rsi, rdx, rcx, r11.
+ */
+read_exact:
+    mov edi, r13d
+1:  xor eax, eax
+    syscall
+    test eax, eax
+    jle 2f
+    add rsi, rax
+    sub edx, eax
+    jg 1b
+    inc eax                     /* ensure SF=0, ZF=0 (>0) */
+2:  ret
+
+/*
+ * idx_to_ptr(eax = 1-based node index 0..64) -> rax = node_pool ptr (or 0, ZF=1)
+ * ptr_to_idx(rax = node_pool ptr or 0)       -> eax = 1-based index 0..64 (ZF=1 if 0)
+ */
+idx_to_ptr:
+    test eax, eax
+    jz 1f
+    shl eax, 4
+    lea rax, [node_pool - 16 + rax]
+1:  ret
+
+ptr_to_idx:
+    test rax, rax
+    jz 1f
+    sub eax, offset node_pool - 16
+    shr eax, 4
+1:  ret
+
 /*
  * get_active_leaf() -> rax = leaf_node, edx = win_id (ZF set if no active window)
  */
 get_active_leaf:
-    mov rax, [bsp_focuses + 8*r14]
-    test rax, rax
+    mov eax, [bsp_focuses + 4*r14]
+    test eax, eax
     jz 1f
     mov edx, [rax + NODE_WIN]
     test edx, edx
@@ -1223,12 +1324,12 @@ get_active_leaf:
 /*
  * activate_node_focus(rdi = leaf_node_ptr, esi = ws_idx)
  * Unified Window & Focus Activation Engine:
- * 1. Synchronizes bsp_focuses[ws_idx] = leaf_node_ptr
+ * 1. Synchronizes bsp_focuses[ws_idx] = leaf_node_ptr (32-bit direct ptr)
  * 2. If node != NULL: records branch history and sets active focus to node->win
- * 3. If node == NULL: clears surface and resets focus to root
+ * 3. If node == NULL: resets focus to root
  */
 activate_node_focus:
-    mov [bsp_focuses + 8*rsi], rdi
+    mov [bsp_focuses + 4*rsi], edi
     test rdi, rdi
     jz anf_root
     mov edx, [rdi + NODE_WIN]
@@ -1257,7 +1358,7 @@ emit_border_pkt:
 
 /*
  * set_focus_buf(edi = win_id, r15 = write cursor)
- * Serialization: paints active/inactive borders and sets input focus.
+ * Serialization: paints active/inactive borders and sets input focus (elides duplicates).
  */
 set_focus_buf:
     test edi, edi
@@ -1272,24 +1373,13 @@ set_focus_buf:
     mov dword ptr [rip + last_focused_win], 0
 
 sfb_root_focus:
-    mov edx, [rip + root_win]
-    mov rax, rdx
-    shl rax, 32
-    or rax, (3 << 16) | (1 << 8) | 42  /* Opcode 42: SetInputFocus (revert_to=1) (12 bytes) */
-    mov [r15 + 0], rax
-    mov dword ptr [r15 + 8], 0
-
-    /* Packet 2: X_ClearArea on root window (Opcode 61, exposures=0, w=0, h=0) (16 bytes) */
-    mov dword ptr [r15 + 12], (4 << 16) | 61
-    mov [r15 + 16], edx
-    mov qword ptr [r15 + 20], 0
-    add r15, 28
-    ret
+    mov edi, [rip + root_win]
+    jmp sfb_do_input_focus
 
 sfb_has_win:
     mov eax, [rip + last_focused_win]
     cmp eax, edi
-    je sfb_do_input_focus       /* Already has active border */
+    je focus_ret                /* Already focused with active border: skip redundant X_SetInputFocus! */
 
     /* If old window exists, paint border_inactive (0x2D2D2D) */
     test eax, eax
@@ -1321,7 +1411,7 @@ focus_ret:
  * Automatically resets r15 to out_buf.
  */
 flush_if_full:
-    cmp r15d, offset out_buf + 640
+    cmp r15d, offset out_buf + 1600
     jb 1f
     push rdi
     push rsi
@@ -1354,7 +1444,7 @@ flush_reset:
     ret
 
 /*
- * spawn_term / spawn_cmd(rsi = cmd_ptr, or 0 for direct PATH terminal exec)
+ * spawn_term / spawn_cmd(rsi = 0 for fiftasm, 1 for direct menu exec, or cmd_ptr for /bin/sh -c)
  * Single SYS_VFORK + SYS_EXECVE (kernel auto-reaps via SIGCHLD=SIG_IGN, socket auto-closes via SOCK_CLOEXEC).
  */
 spawn_term:
@@ -1372,6 +1462,8 @@ spawn_cmd:
     mov r8, [rip + sh_argv + 16]
     test r8, r8
     jz child_term
+    cmp r8, 1
+    je child_menu
 
     mov al, SYS_EXECVE          /* eax == 0 in vfork child! */
     mov edi, offset sh_bin
@@ -1383,10 +1475,29 @@ child_exit:
     xor edi, edi
     syscall
 
+child_menu:
+    mov r9, [rip + saved_home]
+    test r9, r9
+    jz child_term
+    mov r8d, offset str_menu_1
+    call try_exec_home_rel
+    mov r8d, offset str_menu_2
+    call try_exec_home_rel
+    /* Fallback to fiftasm if neither menu script exists */
 child_term:
     mov r8d, offset str_fiftasm
     call execvp_direct
     jmp child_exit
+
+try_exec_home_rel:
+    mov esi, offset out_buf + 16
+    mov [rip + out_buf + 0], rsi
+    mov qword ptr [rip + out_buf + 8], 0
+    mov rdi, rsi
+    mov rsi, r9
+    call copy_zstr
+    dec rdi
+    jmp exec_append_r8
 
 execvp_direct:
     mov [rip + out_buf + 0], r8       /* argv[0] = prog_name */
@@ -1408,7 +1519,7 @@ spawn_ret:
     ret
 
 try_exec_path_entry:
-    lea rdi, [rip + out_buf + 16]
+    mov edi, offset out_buf + 16
 4:  lodsb
     test al, al
     jz 5f
@@ -1419,19 +1530,23 @@ try_exec_path_entry:
 5:  dec rsi
 6:  mov al, '/'
     stosb
-    mov rcx, r8
-7:  mov al, [rcx]
-    stosb
-    inc rcx
-    test al, al
-    jnz 7b
+exec_append_r8:
     mov r10, rsi
+    mov rsi, r8
+    call copy_zstr
     push SYS_EXECVE
     pop rax
-    lea rdi, [rip + out_buf + 16]
-    lea rsi, [rip + out_buf + 0]
+    mov edi, offset out_buf + 16
+    mov esi, offset out_buf + 0
     syscall
     mov rsi, r10
+    ret
+
+copy_zstr:
+1:  lodsb
+    stosb
+    test al, al
+    jnz 1b
     ret
 
 /*
@@ -1515,7 +1630,7 @@ fw_bar_and_focus:
 
 fw_focus:
     /* Focus active window on new workspace (or clear focus to root if empty) */
-    mov rdi, [bsp_focuses + 8*r12]
+    mov edi, [bsp_focuses + 4*r12]
     mov esi, r12d
     jmp activate_node_focus
 
@@ -1538,10 +1653,9 @@ move_window_to_workspace:
     mov rdi, rax
     mov ebx, edx                /* ebx = win */
     movzx ecx, byte ptr [rdi + NODE_FLAGS]
+    and ecx, ~FLAG_ONSCREEN     /* moved window will be off-screen until target WS shown */
     push rcx
-    sub rsp, 16
-    movdqu xmm0, [rdi + NODE_FIRST]
-    movdqu [rsp], xmm0
+    push qword ptr [rdi + NODE_GEOM]
 
     /* Detach from current workspace (rdi = leaf_node) */
     call bsp_tree_detach
@@ -1553,7 +1667,7 @@ move_window_to_workspace:
     mov edi, r14d
     call bsp_arrange_ws_buf
 
-    mov rdi, [bsp_focuses + 8*r14]
+    mov edi, [bsp_focuses + 4*r14]
     mov esi, r14d
     call activate_node_focus
 
@@ -1562,15 +1676,17 @@ move_window_to_workspace:
     mov esi, r12d
     call bsp_tree_insert_into_ws
 
-    movdqu xmm0, [rsp]
-    add rsp, 16
-    pop rcx
-    test cl, cl
+    pop r8                      /* saved int16 [x, y, w, h] */
+    pop rcx                     /* saved flags (without FLAG_ONSCREEN) */
+    mov r9d, [bsp_focuses + 4*r12]
+    mov [r9 + NODE_FLAGS], cl   /* preserves presentation + cached WM_DELETE_WINDOW bits */
+    test cl, FLAG_PRESENT
     jz mw_done
-    mov r9, [bsp_focuses + 8*r12]
-    mov [r9 + NODE_FLAGS], cl
-    test cl, 1
+    lea eax, [r12 + 17]
+    bts ebp, eax                /* mark target ws_flagged_mask */
+    test cl, FLAG_FULLSCREEN
     jnz mw_done                 /* fullscreen: efw_fullscreen recomputes target mon_geom */
+    /* Translate floating int16 [x, y] by monitor origin delta via SSE2 */
     mov edi, r14d
     call get_mon_for_ws
     shl eax, 4
@@ -1579,25 +1695,26 @@ move_window_to_workspace:
     call get_mon_for_ws
     shl eax, 4
     movq xmm2, [mon_geom + rax]
-    psubd xmm2, xmm1
-    paddd xmm0, xmm2
-    movdqu [r9 + NODE_FIRST], xmm0
+    psubd xmm2, xmm1            /* [dx, dy, 0, 0] */
+    packssdw xmm2, xmm2         /* low 32b = [int16 dx, int16 dy] */
+    movd eax, xmm2
+    movd xmm2, eax              /* zero upper 96b so w, h stay untouched */
+    movq xmm0, r8
+    paddw xmm0, xmm2
+    movq [r9 + NODE_GEOM], xmm0
 
 mw_done:
     ret
 
 /*
- * emit_hide_win_pkt(edi = win_id, r15 = write cursor)
- * Serializes 20-byte off-screen ConfigureWindow packet (x = -9999, y = -9999)
- */
-/*
  * present_workspace_buf(edi = ws_idx, r15 = write cursor)
  * Dirty-bit aware workspace restoration:
- * - Dirty (bit 8+ws_idx in ebp): full bsp_arrange_ws_buf + present_ws_flagged.
- * - Clean: 24-byte CWX|CWY|CWStackMode(Above) per window, zero synthetic ConfigureNotify!
+ * - Dirty (bit 8+ws_idx in ebp): full bsp_arrange_ws_buf + gated present_ws_flagged.
+ * - Clean: O(1) fast path for single-window WS; single-pass for tiled-only WS!
  */
 present_workspace_buf:
-    cmp qword ptr [bsp_roots + 8*rdi], 0
+    mov eax, [bsp_roots + 4*rdi]
+    test eax, eax
     jz pwb_done
     lea ecx, [rdi + 8]
     bt ebp, ecx
@@ -1608,8 +1725,16 @@ present_workspace_buf:
     jmp present_ws_flagged
 
 restore_ws_clean:
+    /* O(1) Fast Path: single-window workspace (zero node_pool scan!) */
+    mov edx, [rax + NODE_WIN]
+    test edx, edx
+    jz rwc_multi
+    mov r8, rax
+    jmp rwc_emit_pkt
+
+rwc_multi:
     mov r9d, edi
-    xor esi, esi                /* pass 0 = tiled (Above old_ws), pass 1 = floating/fullscreen (Above tiled) */
+    xor esi, esi                /* pass 0 = tiled (Above old_ws), pass 1 = floating/fullscreen */
 rwc_pass:
     mov ecx, [rip + node_idx]
     test ecx, ecx
@@ -1624,31 +1749,42 @@ rwc_loop:
     and eax, 0xF
     cmp eax, r9d
     jne rwc_next
-    cmp byte ptr [r8 + NODE_FLAGS], 0
-    setne al
+    test byte ptr [r8 + NODE_FLAGS], FLAG_PRESENT
+    setnz al
     movzx eax, al
     cmp eax, esi
     jne rwc_next
 
+    call rwc_emit_pkt
+
+rwc_next:
+    add r8, NODE_SIZE
+    dec ecx
+    jnz rwc_loop
+    inc esi
+    cmp esi, 1
+    jne pwb_done
+    /* Only run pass 1 if ws_flagged_mask bit is set! */
+    lea eax, [r9 + 17]
+    bt ebp, eax
+    jc rwc_pass
+pwb_done:
+    ret
+
+rwc_emit_pkt:
+    or byte ptr [r8 + NODE_FLAGS], FLAG_ONSCREEN
     call flush_if_full
     mov eax, edx
     shl rax, 32
     or rax, (6 << 16) | 12
     mov [r15 + 0], rax
     mov dword ptr [r15 + 8], 0x43 /* CWX | CWY | CWStackMode */
-    mov rax, [r8 + NODE_FIRST]
-    mov [r15 + 12], rax
+    movsx eax, word ptr [r8 + NODE_GEOM + 0]
+    mov [r15 + 12], eax
+    movsx eax, word ptr [r8 + NODE_GEOM + 2]
+    mov [r15 + 16], eax
     mov dword ptr [r15 + 20], 0   /* stack_mode = Above */
     add r15, 24
-
-rwc_next:
-    add r8, 32
-    dec ecx
-    jnz rwc_loop
-    inc esi
-    cmp esi, 2
-    jl rwc_pass
-pwb_done:
     ret
 
 emit_hide_win_pkt:
@@ -1666,16 +1802,19 @@ emit_hide_win_pkt:
 /*
  * hide_ws_windows(ebx = ws_idx, r15 = write cursor):
  * Flat L1 Cache Scan (Zero Stack, Zero Recursion):
- * Scans node_pool and emits 20-byte off-screen ConfigureWindow packets for all active windows in ws_idx.
+ * Clears FLAG_ONSCREEN and emits 20-byte off-screen ConfigureWindow packets.
  */
 hide_ws_windows:
-    mov rdi, [bsp_roots + 8*rbx]
-    test rdi, rdi
+    mov eax, [bsp_roots + 4*rbx]
+    test eax, eax
     jz hww_done
-    mov edi, [rdi + NODE_WIN]
+    mov edi, [rax + NODE_WIN]
     test edi, edi
-    jnz emit_hide_win_pkt       /* O(1) Fast Path: single-window workspace */
+    jz hww_scan
+    and byte ptr [rax + NODE_FLAGS], ~FLAG_ONSCREEN
+    jmp emit_hide_win_pkt       /* O(1) Fast Path: single-window workspace */
 
+hww_scan:
     mov ecx, [rip + node_idx]
     test ecx, ecx
     jz hww_done
@@ -1691,12 +1830,12 @@ hww_loop:
     cmp esi, ebx
     jne hww_next
 
-    /* Window belongs to target workspace: serialize 20-byte off-screen packet */
+    and byte ptr [rdx + NODE_FLAGS], ~FLAG_ONSCREEN
     mov edi, eax
     call emit_hide_win_pkt
 
 hww_next:
-    add rdx, 32
+    add rdx, NODE_SIZE
     dec ecx
     jnz hww_loop
 
@@ -1750,10 +1889,8 @@ create_bar_loop:
     or eax, edx
     mov [r15 + 16], eax                         /* w, h */
 
-    mov dword ptr [r15 + 20], (1 << 16) | 0     /* border_width = 0, class = InputOutput (1) */
-    mov dword ptr [r15 + 24], 0                 /* visual = CopyFromParent (0) */
-    mov dword ptr [r15 + 28], 0x00000a02        /* CWBackPixel | CWOverrideRedirect | CWEventMask */
-    mov dword ptr [r15 + 32], BG_COLOR          /* background pixel (#000000) */
+    mov qword ptr [r15 + 20], (1 << 16) | 0     /* border_width=0, class=1, visual=CopyFromParent(0) */
+    mov qword ptr [r15 + 28], 0x00000a02        /* CWBackPixel|CWOverrideRedirect|CWEventMask, bg=0 */
     mov dword ptr [r15 + 36], 1                 /* override_redirect = True */
     mov dword ptr [r15 + 40], 0x00008000        /* ExposureMask */
 
@@ -1770,41 +1907,33 @@ create_bar_loop:
     jnz create_bar_loop
 create_bar_done:
 
-    /* 3. Pre-create 2 static GCs for X_ImageText8:
-       - bar_gc + 0: active workspace digit GC (fg = BAR_ACTIVE_FG, bg = #000000)
-       - bar_gc + 1: inactive workspace digit GC (fg = BAR_INACTIVE_FG, bg = #000000)
-     */
+    /* 3. Pre-create 2 static GCs for X_ImageText8 (active white, inactive gray) */
     mov ecx, [rip + bar_gc]
     mov edx, [rip + bar_win + 0]
     mov rsi, 12                                 /* GCForeground (4) | GCBackground (8) */
     shl rsi, 32
     or rsi, rdx                                 /* rsi = (12 << 32) | bar_win */
-
-    /* GC 0: Active text + background cell (24 bytes) */
-    mov eax, ecx
+    mov edi, BAR_ACTIVE_FG
+1:  mov eax, ecx
     shl rax, 32
     or rax, (6 << 16) | 55
     mov [r15 + 0], rax
     mov [r15 + 8], rsi
-    mov qword ptr [r15 + 16], BAR_ACTIVE_FG     /* fg = active white (#FFFFFF), bg = 0 */
-
-    /* GC 1: Inactive text + background cell (24 bytes) */
+    mov [r15 + 16], rdi
+    add r15, 24
     inc ecx
-    mov eax, ecx
-    shl rax, 32
-    or rax, (6 << 16) | 55
-    mov [r15 + 24], rax
-    mov [r15 + 32], rsi
-    mov qword ptr [r15 + 40], BAR_INACTIVE_FG   /* fg = inactive gray (#808080), bg = 0 */
+    cmp edi, BAR_INACTIVE_FG
+    mov edi, BAR_INACTIVE_FG
+    jne 1b
 
     /* 4. SelectInput and set background color on root window (20 bytes) */
     mov eax, [rip + root_win]
     shl rax, 32
     or rax, (5 << 16) | 2                       /* Opcode 2: ChangeWindowAttributes (len=5) */
-    mov [r15 + 48], rax
-    mov qword ptr [r15 + 56], 0x00000802        /* CWBackPixel (0x2) | CWEventMask (0x800), pixel 0 */
-    mov dword ptr [r15 + 64], 0x00180001        /* SubstructureRedirect | SubstructureNotify | KeyPress */
-    add r15, 68
+    mov [r15 + 0], rax
+    mov qword ptr [r15 + 8], 0x00000802         /* CWBackPixel (0x2) | CWEventMask (0x800), pixel 0 */
+    mov dword ptr [r15 + 16], 0x00180001        /* SubstructureRedirect | SubstructureNotify | KeyPress */
+    add r15, 20
 
     /* 5. Append initial bar render into [r15] */
     call draw_all_bars_buf
@@ -1943,49 +2072,22 @@ dsw_emit:
 detect_monitors:
     /*
      * Pipelined Startup Handshake:
-     * Batch QueryExtension "XINERAMA" (16 B) + 2x InternAtom (44 B) = 60 bytes in 1 atomic sys_write!
-     * Eliminates an entire roundtrip and 2 syscalls during cold start.
+     * Send pre-encoded 60-byte static QueryExtension("XINERAMA") + 2x InternAtom in 1 sys_write!
      */
-    mov dword ptr [rip + out_buf + 0], (4 << 16) | 98     /* Opcode 98, len 4 words */
-    mov dword ptr [rip + out_buf + 4], 8                  /* name_len = 8 */
-    mov rax, 0x414d4152454e4958                     /* "XINERAMA" */
-    mov [rip + out_buf + 8], rax
-
-    mov dword ptr [rip + out_buf + 16], (5 << 16) | 16    /* Opcode 16, only_if_exists=0, len=5 */
-    mov dword ptr [rip + out_buf + 20], 12                /* name_len = 12 */
-    mov rax, 0x4f544f52505f4d57                     /* "WM_PROTO" */
-    mov [rip + out_buf + 24], rax
-    mov dword ptr [rip + out_buf + 32], 0x534c4f43        /* "COLS" */
-
-    mov dword ptr [rip + out_buf + 36], (6 << 16) | 16    /* Opcode 16, only_if_exists=0, len=6 */
-    mov dword ptr [rip + out_buf + 40], 16                /* name_len = 16 */
-    mov rax, 0x54454c45445f4d57                     /* "WM_DELET" */
-    mov [rip + out_buf + 44], rax
-    mov rax, 0x574f444e49575f45                     /* "E_WINDOW" */
-    mov [rip + out_buf + 52], rax
-
     push SYS_WRITE
     pop rax
     mov edi, r13d
-    mov esi, offset out_buf
+    mov esi, offset x11_init_reqs
     push 60
     pop rdx
     syscall
 
-    /* Read all 3 replies (32 + 32 + 32 = 96 bytes) with full drain */
-    mov edi, r13d
-    xor ebx, ebx
-pipe_replies_loop:
-    xor eax, eax                /* SYS_READ = 0 */
-    lea rsi, [in_buf + rbx]
-    mov edx, 96
-    sub edx, ebx
-    syscall
-    test eax, eax
+    /* Read all 3 replies (32 + 32 + 32 = 96 bytes) via shared read_exact */
+    mov esi, offset in_buf
+    push 96
+    pop rdx
+    call read_exact
     jle mon_detect_done
-    add ebx, eax
-    cmp ebx, 96
-    jl pipe_replies_loop
 
     /* Store ICCCM atoms immediately */
     mov eax, [rip + in_buf + 40]
@@ -1998,70 +2100,45 @@ pipe_replies_loop:
     cmp byte ptr [rip + in_buf + 8], 0        /* present? */
     je mon_detect_done
 
-    movzx r12d, byte ptr [rip + in_buf + 9]    /* opcode base */
-
-    /* Send XineramaQueryScreens (opcode, minor 5, len 1 word) */
-    /* byte 0 = opcode (ebx), byte 1 = minor (5), byte 2..3 = len (1) */
-    mov eax, (1 << 16) | (5 << 8)
-    or eax, r12d
+    movzx eax, byte ptr [rip + in_buf + 9]    /* opcode base */
+    or eax, (1 << 16) | (5 << 8)
     mov [rip + out_buf + 0], eax
 
     push SYS_WRITE
     pop rax
-    mov esi, offset out_buf
-    mov dl, 4                   /* rdi still == r13d, edx was 96 (< 256)! */
+    mov esi, offset out_buf     /* edi still == r13d from read_exact */
+    push 4
+    pop rdx
     syscall
 
-    /* Read reply header + screens (up to 48 bytes) in ONE atomic syscall! */
-    xor ebx, ebx
-qscreens_read_loop:
-    xor eax, eax                /* SYS_READ = 0 */
-    lea rsi, [in_buf + rbx]
-    mov edx, 48
-    sub edx, ebx
-    syscall
-    test eax, eax
+    /* Read 32-byte reply header */
+    mov esi, offset in_buf
+    push 32
+    pop rdx
+    call read_exact
     jle mon_detect_done
-    add ebx, eax
-    cmp ebx, 32
-    jl qscreens_read_loop
 
     cmp byte ptr [rip + in_buf], 1            /* Success reply? */
     jne mon_detect_done
-
     mov ecx, [rip + in_buf + 8]               /* number of screens */
     cmp ecx, 2
-    jl mon_detect_done                  /* 0 or 1 screen: default mon_geom already set */
+    jl mon_detect_done
 
-    /* If num_screens >= 2, ensure we have all 48 bytes (32 header + 16 screens) */
-    cmp ebx, 48
-    jl qscreens_read_loop
+    /* Read 2 screen info structs (16 bytes; rsi is already in_buf + 32!) */
+    push 16
+    pop rdx
+    call read_exact
+    jle mon_detect_done
 
-    /* Monitor 0 (at in_buf + 32) */
-    movsx eax, word ptr [rip + in_buf + 32]   /* x_org */
-    movsx edx, word ptr [rip + in_buf + 34]   /* y_org */
-    shl rdx, 32
-    or rax, rdx
-    mov [rip + mon_geom + 0], rax             /* writes x and y in 1 64-bit store */
-
-    movzx eax, word ptr [rip + in_buf + 36]   /* width */
-    movzx edx, word ptr [rip + in_buf + 38]   /* height */
-    shl rdx, 32
-    or rax, rdx
-    mov [rip + mon_geom + 8], rax             /* writes w and h in 1 64-bit store */
-
-    /* Monitor 1 (at in_buf + 40) */
-    movsx eax, word ptr [rip + in_buf + 40]   /* x_org */
-    movsx edx, word ptr [rip + in_buf + 42]   /* y_org */
-    shl rdx, 32
-    or rax, rdx
-    mov [rip + mon_geom + 16], rax            /* writes x and y in 1 64-bit store */
-
-    movzx eax, word ptr [rip + in_buf + 44]   /* width */
-    movzx edx, word ptr [rip + in_buf + 46]   /* height */
-    shl rdx, 32
-    or rax, rdx
-    mov [rip + mon_geom + 24], rax            /* writes w and h in 1 64-bit store */
+    mov edi, offset mon_geom
+    mov esi, offset in_buf + 32
+1:  movq xmm1, [rsi]
+    call unpack_i16x4
+    movdqa [rdi], xmm0
+    add rsi, 8
+    add rdi, 16
+    cmp edi, offset mon_geom + 32
+    jl 1b
 
     or bpl, 8                           /* Set bit 3 (is_dual_mon = 1) */
     mov word ptr [rip + mon_cur_ws], 8        /* Mon 0 = WS 9 (8), Mon 1 = WS 1 (0) */
@@ -2113,11 +2190,13 @@ handle_map:
     /* node_pool capacity guard (64 nodes, up to 2 per window): never overflow .bss */
     cmp dword ptr [rip + node_idx], 62
     jbe 2f
-    mov rax, [rip + free_node_head]
-    test rax, rax
+    mov eax, [rip + free_node_head]
+    test eax, eax
     jz hm_no_space
-    cmp qword ptr [rax + NODE_FIRST], 0
+    cmp byte ptr [rax + NODE_FIRST], 0
     jne 2f
+    cmp dword ptr [rip + node_idx], 63
+    je 2f
 hm_no_space:
     mov rax, r12                /* pool exhausted: map the window unmanaged instead of corrupting memory */
     shl rax, 32
@@ -2180,26 +2259,14 @@ map_menu_floating:
     mov edi, r14d
     call get_mon_for_ws         /* eax = monitor index (0 or 1) */
     shl eax, 4                  /* 16 bytes per monitor */
-    mov ecx, [mon_geom + rax + 0]   /* mon_x */
-    mov esi, [mon_geom + rax + 4]   /* mon_y */
-    mov r8d, [mon_geom + rax + 8]   /* mon_w */
-    mov r9d, [mon_geom + rax + 12]  /* mon_h */
-
-    /* Desired floating menu size: 400 x 300 centered on active monitor */
-    sub r8d, MENU_W
-    shr r8d, 1
-    add ecx, r8d                    /* ecx = fx */
-    sub r9d, MENU_H
-    shr r9d, 1
-    add esi, r9d                    /* esi = fy */
-
-    shl rsi, 32
-    mov ecx, ecx
-    or rcx, rsi
-    movq xmm0, rcx
+    movdqa xmm0, [mon_geom + rax]
+    pshufd xmm1, xmm0, 0xEE     /* [mon_w, mon_h, ...] */
     mov rax, (MENU_H << 32) | MENU_W
-    movq xmm1, rax
-    punpcklqdq xmm0, xmm1
+    movq xmm2, rax              /* [MENU_W, MENU_H, 0, 0] */
+    psubd xmm1, xmm2
+    psrld xmm1, 1               /* [(mon_w - MENU_W)/2, (mon_h - MENU_H)/2] */
+    paddd xmm0, xmm1            /* [fx, fy, ...] */
+    movlhps xmm0, xmm2          /* [fx, fy, MENU_W, MENU_H] */
     mov edx, r12d
     mov eax, BORDER_PX
     call present_window_core
@@ -2220,6 +2287,7 @@ handle_unmap:
     cmp edx, [rip + menu_win]
     jne 2f
     mov dword ptr [rip + menu_win], 0
+    mov dword ptr [rip + last_focused_win], 0
     call get_active_leaf
     jz event_loop
     mov edi, edx
@@ -2246,7 +2314,7 @@ found_unmap_node:
 
     mov edi, r14d
     call bsp_arrange_ws_buf
-    mov rdi, [bsp_focuses + 8*r14]
+    mov edi, [bsp_focuses + 4*r14]
     mov esi, r14d
     call activate_node_focus
     jmp event_loop
@@ -2266,23 +2334,23 @@ bsp_tree_insert_into_ws:
     mov [rax + NODE_INFO], dl  /* packed NODE_INFO: (ws_idx << 1) | 0 */
     mov r9, rax                /* r9 = new leaf */
 
-    mov rdi, [bsp_roots + 8*r8]
-    test rdi, rdi
+    mov edi, [bsp_roots + 4*r8]
+    test edi, edi
     jnz ws_split_leaf
 
     /* First window on this workspace becomes root */
-    mov [bsp_roots + 8*r8], r9
+    mov [bsp_roots + 4*r8], r9d
     jmp ws_insert_done
 
 ws_split_leaf:
-    mov r10, [bsp_focuses + 8*r8]
-    test r10, r10
+    mov r10d, [bsp_focuses + 4*r8]
+    test r10d, r10d
     jnz ws_has_focus
     call bsp_first_leaf
     mov r10, rax
 ws_has_focus:
     call alloc_node
-    mov r11, rax               /* r11 = new split node */
+    mov r11, rax               /* r11 = new split node ptr */
 
     /* Determine split direction from bpl bits 1..2: 1 = V, 2 = H, 0 = auto */
     mov ecx, ebp
@@ -2298,8 +2366,8 @@ ws_has_focus:
 ws_auto_split:
     /* Alternate split: invert parent's split bit (or 0 if root) */
     xor ecx, ecx
-    mov rax, [r10 + NODE_PARENT]
-    test rax, rax
+    movzx eax, byte ptr [r10 + NODE_PARENT]
+    call idx_to_ptr
     jz ws_apply_split
     movzx ecx, byte ptr [rax + NODE_INFO]
     xor ecx, 1
@@ -2309,35 +2377,44 @@ ws_apply_split:
     lea edx, [r8 + r8]          /* ws_idx << 1 */
     or cl, dl                   /* pack (ws_idx << 1) | split_type into 1 byte! */
     mov [r11 + NODE_INFO], cl
-    mov rax, [r10 + NODE_PARENT]
-    mov [r11 + NODE_PARENT], rax
+    mov al, [r10 + NODE_PARENT]
+    mov [r11 + NODE_PARENT], al /* copy parent index */
 
-    mov [r11 + NODE_FIRST], r10
-    mov [r11 + NODE_SECOND], r9
-    mov [r10 + NODE_PARENT], r11
-    mov [r9 + NODE_PARENT], r11
+    mov rax, r10
+    call ptr_to_idx
+    mov [r11 + NODE_FIRST], al
+    mov dl, al                  /* dl = idx(r10) */
 
-    /* Branchless parent / root slot selection */
-    lea rcx, [bsp_roots + 8*r8] /* Default target: &bsp_roots[ws_idx] */
+    mov rax, r9
+    call ptr_to_idx
+    mov [r11 + NODE_SECOND], al
 
-    test rax, rax
-    jz ws_link_done             /* If no parent, r11 becomes new root */
+    mov rax, r11
+    call ptr_to_idx
+    mov [r10 + NODE_PARENT], al
+    mov [r9 + NODE_PARENT], al
+    mov r10b, al                /* r10b = idx(r11) */
 
-    /* Parent exists: select first or second child slot branchlessly via cmove */
-    lea rdx, [rax + NODE_FIRST]
+    /* Link new split node into parent or bsp_roots[r8] */
+    movzx eax, byte ptr [r11 + NODE_PARENT]
+    call idx_to_ptr
+    jnz ws_link_parent
+    mov [bsp_roots + 4*r8], r11d
+    jmp ws_insert_done
+
+ws_link_parent:
     lea rcx, [rax + NODE_SECOND]
-    cmp [rdx], r10
-    cmove rcx, rdx              /* If first == r10, rcx = &parent->first, else &parent->second */
-
-ws_link_done:
-    mov [rcx], r11              /* Link new split node into parent or root slot */
+    lea rdi, [rax + NODE_FIRST]
+    cmp [rdi], dl
+    cmove rcx, rdi
+    mov [rcx], r10b
 
 ws_insert_done:
-    mov [bsp_focuses + 8*r8], r9
+    mov [bsp_focuses + 4*r8], r9d
     mov rdi, r9
     call bsp_update_history
 
-    /* Eager O(1) Cache Registration */
+    /* Eager O(1) Hash Table Registration */
     mov edi, [r9 + NODE_WIN]
     mov rsi, r9
     jmp win_cache_put           /* Tail call */
@@ -2352,83 +2429,97 @@ bsp_tree_detach:
     lea ecx, [r9 + 8]
     bts ebp, ecx                            /* mark workspace dirty */
 
-    /* Eager Invalidation from MRU and Hash Table */
+    /* Eager Invalidation from MRU and Open-Addressing Hash Table */
     mov edi, [r8 + NODE_WIN]
     call win_cache_evict
-    mov dword ptr [r8 + NODE_WIN], 0    /* Clear window ID so free/detached nodes never match linear scan */
+    mov dword ptr [r8 + NODE_WIN], 0
 
-    mov r10, [r8 + NODE_PARENT]
-    test r10, r10
+    mov rax, r8
+    call ptr_to_idx
+    mov dl, al                              /* dl = idx(r8) */
+
+    movzx eax, byte ptr [r8 + NODE_PARENT]
+    call idx_to_ptr
     jnz td_has_parent
 
-    /* Removing root: push leaf node (r8) onto O(1) free-list! (r10 == 0) */
-    mov rax, [rip + free_node_head]
-    mov [r8 + NODE_FIRST], rax
-    mov [rip + free_node_head], r8
+    /* Removing root: push leaf onto O(1) free-list! */
+    mov eax, [rip + free_node_head]
+    call ptr_to_idx
+    mov [r8 + NODE_FIRST], al
+    mov [rip + free_node_head], r8d
 
-    mov [bsp_roots + 8*r9], r10
-    mov [bsp_focuses + 8*r9], r10
+    mov dword ptr [bsp_roots + 4*r9], 0
+    mov dword ptr [bsp_focuses + 4*r9], 0
     ret
 
 td_has_parent:
-    /* Branchless sibling selection: if (first == r8) sibling = second */
-    mov r11, [r10 + NODE_FIRST]
-    mov rax, [r10 + NODE_SECOND]
-    cmp r11, r8
-    cmove r11, rax
+    mov r10, rax                            /* r10 = parent split node ptr */
+    /* Branchless sibling index selection: if (first == dl) sib = second */
+    movzx r11d, byte ptr [r10 + NODE_FIRST]
+    movzx eax, byte ptr [r10 + NODE_SECOND]
+    cmp r11b, dl
+    cmove r11d, eax                         /* r11b = sibling idx */
 
-    mov rax, [r10 + NODE_PARENT]
-    mov [r11 + NODE_PARENT], rax
+    mov cl, [r10 + NODE_PARENT]             /* cl = grandparent idx */
+    mov eax, r11d
+    call idx_to_ptr
+    mov [rax + NODE_PARENT], cl             /* sib->parent = gp_idx */
+    mov rdi, rax                            /* rdi = sib ptr (for bsp_first_leaf) */
 
-    /* Branchless grandparent / root slot selection */
-    lea rcx, [bsp_roots + 8*r9] /* Default target: &bsp_roots[ws_idx] */
+    mov rax, r10
+    call ptr_to_idx
+    mov esi, eax                            /* sil = idx(r10) */
 
-    test rax, rax
-    jz td_store_sib             /* If no grandparent, update bsp_roots directly */
+    movzx eax, cl
+    call idx_to_ptr
+    jnz td_link_gp
+    mov [bsp_roots + 4*r9], edi
+    jmp td_update_focus
 
-    /* Grandparent exists: select first or second child slot branchlessly */
-    lea rdx, [rax + NODE_FIRST]
+td_link_gp:
     lea rcx, [rax + NODE_SECOND]
-    cmp [rdx], r10
-    cmove rcx, rdx
+    lea r11, [rax + NODE_FIRST]
+    cmp [r11], sil
+    cmove rcx, r11
+    mov rax, rdi
+    call ptr_to_idx
+    mov [rcx], al
 
-td_store_sib:
-    mov [rcx], r11              /* Relink promoted sibling */
-    mov rdi, r11
-    call bsp_first_leaf
-    cmp [bsp_focuses + 8*r9], r8            /* only move focus if the detached leaf was focused */
+td_update_focus:
+    push rsi                                /* preserve sil = idx(r10) */
+    call bsp_first_leaf                     /* rax = first leaf ptr in promoted sibling */
+    pop rsi
+    cmp [bsp_focuses + 4*r9], r8d           /* only move focus if detached leaf was focused */
     jne td_done
-    mov [bsp_focuses + 8*r9], rax
+    mov [bsp_focuses + 4*r9], eax
 
 td_done:
     /* Push both detached leaf (r8) and split parent (r10) onto O(1) free-list! */
-    mov rax, [rip + free_node_head]
-    mov [r10 + NODE_FIRST], rax
-    mov [r8 + NODE_FIRST], r10
-    mov [rip + free_node_head], r8
+    mov eax, [rip + free_node_head]
+    call ptr_to_idx
+    mov [r10 + NODE_FIRST], al
+    mov [r8 + NODE_FIRST], sil
+    mov [rip + free_node_head], r8d
     ret
 
 /*
- * alloc_node() -> rax = pointer to new 32-byte aligned node
- * Zero-Overhead Fast-Path Allocator:
- * - Fresh nodes: Bump allocator in zero-initialized .bss pool (5 instructions, 0 zeroing stalls)
- * - Recycled nodes: O(1) L1-hot Free-List pop with atomic vector reset
+ * alloc_node() -> rax = pointer to new 16-byte aligned node
  */
 alloc_node:
-    mov rax, [rip + free_node_head]
-    test rax, rax
+    mov eax, [rip + free_node_head]
+    test eax, eax
     jnz 1f
-    mov eax, [rip + node_idx]
     inc dword ptr [rip + node_idx]
-    shl rax, 5
-    lea rax, [node_pool + rax]
-    ret
+    mov eax, [rip + node_idx]
+    jmp idx_to_ptr
 1:
-    mov rdx, [rax + NODE_FIRST]
-    mov [rip + free_node_head], rdx
+    mov rcx, rax
+    movzx eax, byte ptr [rcx + NODE_FIRST]
+    call idx_to_ptr
+    mov [rip + free_node_head], eax
     pxor xmm0, xmm0
-    movdqa [rax + 0], xmm0
-    movdqa [rax + 16], xmm0
+    movdqa [rcx], xmm0
+    mov rax, rcx
     ret
 
 bsp_first_leaf:
@@ -2437,8 +2528,9 @@ bsp_first_leaf:
 bfl_loop:
     cmp dword ptr [rdi + NODE_WIN], 0
     jne bfl_found
-    mov rdi, [rdi + NODE_FIRST]
-    test rdi, rdi
+    movzx eax, byte ptr [rdi + NODE_FIRST]
+    call idx_to_ptr
+    mov rdi, rax
     jnz bfl_loop
 bfl_null:
     xor eax, eax
@@ -2447,52 +2539,88 @@ bfl_found:
     mov rax, rdi
     ret
 
+/* win_hash(eax = win_id) -> edx = (win_id ^ (win_id >> 21)) & 63 */
+win_hash:
+    mov edx, eax
+    shr edx, 21
+    xor edx, eax
+    and edx, 63
+    ret
+
+/* win_hash_find(eax = win_id) -> edx = slot, ecx = [win_hash_ids + 4*rdx] (ZF=1 on miss) */
+win_hash_find:
+    call win_hash
+1:  mov ecx, [win_hash_ids + 4*rdx]
+    test ecx, ecx
+    jz 2f
+    cmp ecx, eax
+    je 2f
+    inc edx
+    and edx, 63
+    jmp 1b
+2:  test ecx, ecx
+    ret
+
 /*
  * win_cache_put(edi = win_id, rsi = node_ptr)
- * Atomically registers window in 1-cycle MRU cache and 32-entry Direct Hash Table.
- * Clobbers: edx, rcx. Preserves all other registers.
+ * Registers window in 1-cycle MRU and 64-entry Open-Addressing Hash Table (load <= 0.5).
  */
 win_cache_put:
     test edi, edi
     jz 1f
     mov [rip + win_mru_id], edi
-    mov [rip + win_mru_node], rsi
-    mov edx, edi
-    shr edx, 21
-    xor edx, edi
-    and edx, 31
-    lea rcx, [win_hash_tab + 8*rdx]
-    mov [rcx + 0], edi
-    mov edx, esi
-    sub edx, offset node_pool
-    mov [rcx + 4], edx
+    mov [rip + win_mru_node], esi
+    mov eax, edi
+    call win_hash_find
+    mov rax, rsi
+    call ptr_to_idx
+    mov [win_hash_ids + 4*rdx], edi
+    mov [win_hash_idx + rdx], al
 1:  ret
 
 /*
  * win_cache_evict(edi = win_id)
- * Atomically invalidates window from MRU and Hash Table.
- * Clobbers: edx, rcx. Preserves all other registers.
+ * Removes window from MRU and Hash Table using Knuth backward-shift deletion (no tombstones!).
  */
 win_cache_evict:
     test edi, edi
-    jz 1f
+    jz 9f
     cmp edi, [rip + win_mru_id]
-    jne 2f
-    mov dword ptr [rip + win_mru_id], 0
-2:
-    mov edx, edi
-    shr edx, 21
-    xor edx, edi
-    and edx, 31
-    lea rcx, [win_hash_tab + 8*rdx]
-    cmp [rcx + 0], edi
     jne 1f
-    mov dword ptr [rcx + 0], 0
-1:  ret
+    mov dword ptr [rip + win_mru_id], 0
+1:  mov eax, edi
+    call win_hash_find
+    jz 9f
+    mov ecx, edx                /* hole j = edx; scan i = ecx forward */
+4:  inc ecx
+    and ecx, 63
+    mov eax, [win_hash_ids + 4*rcx]
+    test eax, eax
+    jz 5f
+    push rdx
+    call win_hash
+    mov r10d, edx               /* r = hash(eax) & 63 */
+    pop rdx
+    mov r11d, edx
+    sub r11d, r10d
+    and r11d, 63
+    mov eax, ecx
+    sub eax, r10d
+    and eax, 63
+    cmp r11d, eax
+    jge 4b
+    mov eax, [win_hash_ids + 4*rcx]
+    mov [win_hash_ids + 4*rdx], eax
+    mov al, [win_hash_idx + rcx]
+    mov [win_hash_idx + rdx], al
+    mov edx, ecx                /* new hole j = i */
+    jmp 4b
+5:  mov dword ptr [win_hash_ids + 4*rdx], 0
+9:  ret
 
 /*
  * bsp_find_win_global(esi = win_id) -> rax = leaf_node, ecx = ws_idx (or rax=0 if not found)
- * Ultra-fast O(1) global window lookup across all workspaces.
+ * Strict O(1) lookup for BOTH hits AND misses (zero node_pool linear scans!).
  */
 bsp_find_win_global:
     test esi, esi
@@ -2501,97 +2629,66 @@ bsp_find_win_global:
     /* 1. Fast Path: 1-entry MRU Cache (~1 cycle) */
     cmp esi, [rip + win_mru_id]
     jne bfwg_check_hash
-    mov rax, [rip + win_mru_node]
+    mov eax, [rip + win_mru_node]
     cmp [rax + NODE_WIN], esi
     je bfwg_ret
     mov dword ptr [rip + win_mru_id], 0
 
-    /* 2. O(1) Path: 32-entry Compact 8-byte Direct Hash Table (~3 cycles, 256 B) */
+    /* 2. O(1) Path: 64-entry Linear-Probing Open-Addressing Hash Table */
 bfwg_check_hash:
     mov eax, esi
-    shr eax, 21
-    xor eax, esi
-    and eax, 31
-    lea rdx, [win_hash_tab + 8*rax]
-    cmp [rdx + 0], esi
-    jne bfwg_scan_fallback
-    mov eax, [rdx + 4]
-    lea rax, [node_pool + rax]
-    cmp [rax + NODE_WIN], esi
-    jne bfwg_hash_inv
-    /* HIT: Promote to MRU */
+    call win_hash_find
+    jz bfwg_null                /* Empty slot = definite miss (zero linear scan!) */
+
+    movzx eax, byte ptr [win_hash_idx + rdx]
+    call idx_to_ptr
     mov [rip + win_mru_id], esi
-    mov [rip + win_mru_node], rax
+    mov [rip + win_mru_node], eax
 bfwg_ret:
     movzx ecx, byte ptr [rax + NODE_INFO]
     shr ecx, 1
     and ecx, 0xF
     ret
 
-bfwg_hash_inv:
-    mov dword ptr [rdx + 0], 0
-
-    /* 3. Fallback: Flat L1 linear scan of node_pool (zero stack, zero recursion) */
-bfwg_scan_fallback:
-    mov ecx, [rip + node_idx]         /* total nodes allocated so far (<= 128) */
-    test ecx, ecx
-    jz bfwg_null
-    mov edx, offset node_pool
-
-bfwg_scan_loop:
-    cmp [rdx + NODE_WIN], esi
-    je bfwg_found
-    add rdx, 32                 /* 32 bytes per node */
-    dec ecx
-    jnz bfwg_scan_loop
-
-bfwg_not_found:
 bfwg_null:
     xor eax, eax
     ret
 
-bfwg_found:
-    mov edi, esi
-    mov rsi, rdx                /* rsi = leaf node pointer */
-    call win_cache_put
-    mov rax, rsi
-    jmp bfwg_ret
-
 /*
  * bsp_update_history(rdi = focused_leaf_node)
- * Ascends from leaf to root, recording which child branch was active in bit 7 of parent's NODE_INFO:
- * bit 7 = 0 if FIRST child was active, bit 7 = 1 (0x80) if SECOND child was active.
+ * Ascends from leaf to root, recording which child branch was active in bit 7 of parent's NODE_INFO.
  */
 bsp_update_history:
     test rdi, rdi
     jz buh_ret
+    mov rax, rdi
+    call ptr_to_idx
 buh_loop:
-    mov rax, [rdi + NODE_PARENT]
-    test rax, rax
+    mov r10b, al                /* r10b = idx(child) (preserves r8, r9, rdx!) */
+    movzx eax, byte ptr [rdi + NODE_PARENT]
+    mov r11b, al
+    call idx_to_ptr
     jz buh_ret
-    /* Branchless bit-setting: bit 7 = (child != FIRST) << 7 */
-    cmp [rax + NODE_FIRST], rdi
+    cmp [rax + NODE_FIRST], r10b
     setne cl
     shl cl, 7
-    and byte ptr [rax + NODE_INFO], 0x7F    /* Clear bit 7 */
-    or byte ptr [rax + NODE_INFO], cl       /* Set bit 7 branchlessly */
+    and byte ptr [rax + NODE_INFO], 0x7F
+    or byte ptr [rax + NODE_INFO], cl
     mov rdi, rax
+    mov al, r11b
     jmp buh_loop
 buh_ret:
     ret
 
 /*
  * bsp_arrange_ws_buf(edi = ws_idx, r15 = write cursor)
- * Appends ConfigureWindow (32 bytes) packets for all windows in ws_idx to [r15].
- * Frameless Zero-Stack tail dispatch into bsp_arrange_node.
+ * Appends ConfigureWindow + ConfigureNotify ONLY for leaves whose geometry changed (Zero-Delta!).
  */
 bsp_arrange_ws_buf:
-    cmp dword ptr [rip + arrange_only], 0
-    jne 1f
     lea ecx, [rdi + 8]
     btr ebp, ecx                /* workspace geometry will now be clean */
-1:  mov r8, [bsp_roots + 8*rdi] /* r8 = root node */
-    test r8, r8
+    mov r8d, [bsp_roots + 4*rdi]
+    test r8d, r8d
     jz arrange_ws_done
 
     /* Get monitor geometry for this workspace (rdi = ws_idx) */
@@ -2610,23 +2707,27 @@ arrange_ws_done:
 
 /*
  * bsp_arrange_node(rdi = node, xmm0 = [x, y, w, h])
- * Writes 32-byte ConfigureWindow packets to [r15] cursor.
- * Vectorized layout engine: all 4 spatial dimensions [x, y, w, h] packed in 128-bit XMM.
+ * Zero-Delta Vectorized Layout Engine: skips untouched leaves completely!
  */
 bsp_arrange_node:
     mov edx, [rdi + NODE_WIN]
     test edx, edx
     jz do_ws_split
-    cmp byte ptr [rdi + NODE_FLAGS], 0
-    jne arrange_ws_done                      /* fullscreen/floating leaf: keeps own geometry */
-    mov eax, [rip + arrange_only]
-    test eax, eax
+    test byte ptr [rdi + NODE_FLAGS], FLAG_PRESENT
+    jnz arrange_ws_done                      /* fullscreen/floating leaf: keeps own geometry */
+
+    /* Zero-Delta Geometry Filter: pack int16 [x,y,w,h] and compare with cached NODE_GEOM */
+    movdqa xmm1, xmm0
+    packssdw xmm1, xmm1
+    movq r9, xmm1
+    test byte ptr [rdi + NODE_FLAGS], FLAG_ONSCREEN
     jz 1f
-    cmp eax, edx
-    jne arrange_ws_done                      /* targeted arrange: skip every other window */
+    cmp r9, [rdi + NODE_GEOM]
+    je arrange_ws_done                       /* Exact match on-screen: zero packets, zero client wakeup! */
 1:
+    mov [rdi + NODE_GEOM], r9                /* cache packed int16 [x, y, w, h] */
+    or byte ptr [rdi + NODE_FLAGS], FLAG_ONSCREEN
     call flush_if_full
-    movdqu [rdi + NODE_FIRST], xmm0          /* cache [x, y, w, h] in leaf node */
 
     /* 1. Leaf window: 32 bytes ConfigureWindow */
     mov eax, edx
@@ -2635,35 +2736,18 @@ bsp_arrange_node:
     mov [r15 + 0], rax                       /* 64-bit store: header + win_id */
     mov dword ptr [r15 + 8], 31              /* value_mask: CWX|CWY|CWWidth|CWHeight|CWBorderWidth */
     movups [r15 + 12], xmm0                  /* SIMD 128-bit store: [x, y, w, h] written all at once! */
-    mov dword ptr [r15 + 28], BORDER_PX       /* border_width */
+    mov dword ptr [r15 + 28], BORDER_PX      /* border_width */
     cmp edx, [rip + warp_win]
     jne 3f
-    mov eax, [r15 + 20]                      /* record center of this window (root coords) */
-    shr eax, 1
-    add eax, [r15 + 12]
-    mov [rip + warp_x], eax
-    mov eax, [r15 + 24]
-    shr eax, 1
-    add eax, [r15 + 16]
-    mov [rip + warp_y], eax
+    pshufd xmm1, xmm0, 0xEE                  /* [w, h, w, h] */
+    psrld xmm1, 1                            /* [w/2, h/2, ...] */
+    paddd xmm1, xmm0                         /* [x + w/2, y + h/2, ...] */
+    movq [rip + warp_x], xmm1                /* writes warp_x + adjacent warp_y */
 3:
-    /* 2. ICCCM Synthetic ConfigureNotify via X_SendEvent (44 bytes) */
-    mov rax, rdx
-    shl rax, 32
-    or rax, (11 << 16) | 25                  /* Opcode 25: X_SendEvent (len=11 words) */
-    mov [r15 + 32], rax                      /* destination = win_id */
-    mov rcx, (22 << 32) | 0x00020000
-    mov [r15 + 40], rcx                      /* event_mask = StructureNotifyMask, type = 22 */
-    mov rax, rdx
-    shl rax, 32
-    or rax, rdx
-    mov [r15 + 48], rax                      /* event = win_id, window = win_id */
-    mov dword ptr [r15 + 56], 0              /* aboveSibling = None (0) */
-    packssdw xmm0, xmm0                      /* Pack 4x INT32 [x, y, w, h] to 4x INT16 */
-    movq [r15 + 60], xmm0                    /* Store [x, y, w, h] (8 bytes) */
-    mov qword ptr [r15 + 68], BORDER_PX       /* border_width, override = 0, pad = 0 */
-    add r15, 76
-    ret
+    add r15, 32
+    /* 2. ICCCM Synthetic ConfigureNotify via shared helper (44 bytes) */
+    mov ecx, BORDER_PX
+    jmp emit_synth_configure_notify
 
 do_ws_split:
     push rdi                                 /* Save parent node (8 bytes) */
@@ -2685,12 +2769,16 @@ do_ws_split:
     mov [rsp + 4*rax + 8], edx               /* Child 2: dim2 = dim - delta */
 
     /* Dispatch Child 1 */
-    mov rdi, [rdi + NODE_FIRST]
+    movzx eax, byte ptr [rdi + NODE_FIRST]
+    call idx_to_ptr
+    mov rdi, rax
     call bsp_arrange_node
 
     /* Dispatch Child 2 (zero recomputation!) */
     mov rdi, [rsp + 16]                      /* Parent node */
-    mov rdi, [rdi + NODE_SECOND]
+    movzx eax, byte ptr [rdi + NODE_SECOND]
+    call idx_to_ptr
+    mov rdi, rax
     movups xmm0, [rsp]                       /* Child 2 rect */
     add rsp, 24                              /* Clean up frame + parent (16 + 8) */
     jmp bsp_arrange_node                     /* Pure Tail Call! */
@@ -2701,18 +2789,22 @@ do_ws_split:
  * True 2D BSP Tree Directional Traversal (Zero-Stack Frameless)
  * orient: 0 = Vertical (h/l), 1 = Horizontal (k/j)
  * dir:    0 = Left / Up (first), 1 = Right / Down (second)
- * Scratch registers used: rdi, esi, edx, r8, r9, rax
  */
 bsp_node_in_direction:
     test rdi, rdi
     jz nid_null
     cmp dword ptr [rdi + NODE_WIN], 0
     je nid_null
+    mov rax, rdi
+    call ptr_to_idx
 
 nid_climb:
-    mov r8, [rdi + NODE_PARENT]
-    test r8, r8
+    mov r9b, al                 /* r9b = idx(cur) */
+    movzx eax, byte ptr [rdi + NODE_PARENT]
+    mov cl, al                  /* cl = idx(parent) (preserves r10d for key_hjkl_disp!) */
+    call idx_to_ptr
     jz nid_null                 /* Reached root without finding matching split */
+    mov r8, rax                 /* r8 = parent ptr */
 
     /* Check parent split orientation (bit 0 of NODE_INFO) */
     movzx eax, byte ptr [r8 + NODE_INFO]
@@ -2721,21 +2813,22 @@ nid_climb:
     jne nid_climb_next
 
     /* Branchless check: on_first == (dir != 0) -> crosses boundary */
-    cmp [r8 + NODE_FIRST], rdi
+    cmp [r8 + NODE_FIRST], r9b
     sete al
     cmp al, dl
     je nid_found_branch
 
 nid_climb_next:
     mov rdi, r8
+    mov al, cl
     jmp nid_climb
 
 nid_found_branch:
-    /* Branchless child selection: edx == 0 ? first : second */
-    mov r9, [r8 + NODE_SECOND]
-    mov rax, [r8 + NODE_FIRST]
+    /* Branchless child index selection: edx == 0 ? first : second */
+    movzx ecx, byte ptr [r8 + NODE_SECOND]
+    movzx eax, byte ptr [r8 + NODE_FIRST]
     test edx, edx
-    cmovz r9, rax
+    jmp dive_step
 
 dive_down:
     test r9, r9
@@ -2749,18 +2842,20 @@ dive_down:
     je dive_same_orient
 
     /* Perpendicular split: follow last-focused history bit (bit 7 of NODE_INFO) branchlessly */
+    movzx ecx, byte ptr [r9 + NODE_SECOND]
+    movzx eax, byte ptr [r9 + NODE_FIRST]
     test byte ptr [r9 + NODE_INFO], 0x80
-    mov rax, [r9 + NODE_SECOND]
-    mov r9, [r9 + NODE_FIRST]
-    cmovnz r9, rax
-    jmp dive_down
+    jmp dive_step
 
 dive_same_orient:
     /* Same orientation: take opposite side of dir to land on closest neighbor branchlessly */
-    mov rax, [r9 + NODE_FIRST]
-    mov r9, [r9 + NODE_SECOND]
+    movzx ecx, byte ptr [r9 + NODE_FIRST]
+    movzx eax, byte ptr [r9 + NODE_SECOND]
     test edx, edx
-    cmovnz r9, rax
+dive_step:
+    cmovnz eax, ecx
+    call idx_to_ptr
+    mov r9, rax
     jmp dive_down
 
 nid_success:
@@ -2772,23 +2867,14 @@ nid_null:
     ret
 
 exit_clean:
-    xor edi, edi
+    xor ebx, ebx
     jmp do_exit
 
 exit_fail:
     push 1
-    pop rdi
+    pop rbx
 
 do_exit:
-    push rdi
-    call kill_xorg
-    pop rdi
-    push SYS_EXIT
-    pop rax
-    syscall
-
-/* kill_xorg: if we spawned Xorg, SIGTERM it and reap it */
-kill_xorg:
     mov rdi, [rip + xorg_pid]
     test rdi, rdi
     jle 1f
@@ -2797,15 +2883,16 @@ kill_xorg:
     push 15                     /* SIGTERM */
     pop rsi
     syscall
-    mov rdi, [rip + xorg_pid]
-    push SYS_WAIT4
+    push SYS_WAIT4              /* rdi still == xorg_pid */
     pop rax
     xor esi, esi
     xor edx, edx
     xor r10d, r10d
     syscall
-    mov qword ptr [rip + xorg_pid], 0
-1:  ret
+1:  mov edi, ebx
+    push SYS_EXIT
+    pop rax
+    syscall
 
 /*
  * start_xorg: fork + exec "/usr/bin/X :0 -ac [vtN] -keeptty".
@@ -2845,7 +2932,7 @@ start_xorg:
     mov [rip + x_argv + 24], rax      /* ... -ac vtN -keeptty */
     mov eax, offset x_keep_str
     mov [rip + x_argv + 32], rax
-2:  push SYS_FORK
+2:  push SYS_VFORK
     pop rax
     syscall
     test rax, rax
@@ -2871,6 +2958,14 @@ x11_setup_req:
     .byte 0, 0, 0, 0
     .byte 0, 0, 0, 0
 
+x11_init_reqs:
+    .long (4 << 16) | 98, 8
+    .ascii "XINERAMA"
+    .long (5 << 16) | 16, 12
+    .ascii "WM_PROTOCOLS"
+    .long (6 << 16) | 16, 16
+    .ascii "WM_DELETE_WINDOW"
+
 disp_env_str:
     .asciz "DISPLAY=:0"
 x_path:
@@ -2889,9 +2984,10 @@ sh_bin:
 sh_arg_c:
     .asciz "-c"
 
-cmd_menu:
-    .asciz "f=$HOME/dotfiles/scripts/nviciod.sh;[ -x \"$f\" ]||f=$HOME/dotfile/dmenuscript;[ -x \"$f\" ]&&exec \"$f\";exec fiftasm"
-
+str_menu_1:
+    .asciz "/dotfiles/scripts/nviciod.sh"
+str_menu_2:
+    .asciz "/dotfile/dmenuscript"
 str_fiftasm:
     .asciz "fiftasm"
 
@@ -2987,58 +3083,60 @@ vt_arg:
 .bss
 .align 16
 /* Monitor configuration: up to 2 monitors (16 bytes each: x, y, w, h) */
-mon_geom:       .space 32
-bsp_roots:      .space 72       /* 9 x 8 bytes pointers */
-bsp_focuses:    .space 72       /* 9 x 8 bytes pointers */
-free_node_head: .quad 0         /* O(1) recycled BSP node free-list head */
-win_mru_node:   .quad 0
-saved_envp:     .quad 0
-saved_path:     .quad 0
-term_path_hint: .quad 0         /* O(1) cached PATH entry for fiftasm */
-xorg_pid:       .quad 0
+mon_geom:         .space 32
+saved_envp:       .quad 0
+saved_path:       .quad 0
+saved_home:       .quad 0
+term_path_hint:   .quad 0       /* O(1) cached PATH entry for fiftasm */
+xorg_pid:         .quad 0
 drag_last_coords: .quad 0       /* Last rendered (Y<<32)|X or (H<<32)|W for Zero-Delta filtering */
-drag_node:      .quad 0         /* Leaf node pointer of window being dragged */
-win_hash_tab:   .space 256      /* 32 entries * 8 bytes (win_id, node_pool byte offset) */
-env_buf:        .space 152      /* Up to 18 env vars + DISPLAY=:0 + NULL for TTY login */
+win_hash_ids:     .space 256    /* 64-entry open-addressing hash table keys (load <= 0.5) */
+env_buf:          .space 152    /* Up to 18 env vars + DISPLAY=:0 + NULL for TTY login */
 
-root_win:       .long 0
-bar_win:        .long 0, 0      /* bar_win for Monitor 0 and Monitor 1 */
-bar_gc:         .long 0         /* base GC ID (bar_gc+0=active, +1=inactive) */
-atom_wm_proto:  .long 0         /* WM_PROTOCOLS atom */
-atom_wm_del:    .long 0         /* WM_DELETE_WINDOW atom */
+root_win:         .long 0
+bar_win:          .long 0, 0    /* bar_win for Monitor 0 and Monitor 1 */
+bar_gc:           .long 0       /* base GC ID (bar_gc+0=active, +1=inactive) */
+atom_wm_proto:    .long 0       /* WM_PROTOCOLS atom */
+atom_wm_del:      .long 0       /* WM_DELETE_WINDOW atom */
 last_focused_win: .long 0       /* Last window with active border (for de-focus) */
 last_unmapped_win: .long 0      /* Last detached XID for O(1) DestroyNotify deduplication */
-win_mru_id:     .long 0
-node_idx:       .long 0
-ev_q_head:      .long 0         /* Current read offset in event_queue */
-ev_q_tail:      .long 0         /* Total bytes available in event_queue */
-last_kill_win:  .long 0         /* Last window where kill was requested */
-menu_win:       .long 0         /* Floating menu window XID spawned by Mod+d */
-warp_win:       .long 0         /* != 0: bsp_arrange_node records this window's center */
-warp_x:         .long 0
-warp_y:         .long 0
-arrange_only:   .long 0         /* != 0: bsp_arrange_node only emits for this window */
-drag_win:       .long 0         /* Target window being moved or resized */
-drag_btn:       .long 0         /* 1 = Move (Button 1), 3 = Resize (Button 3) */
-drag_off_x:     .long 0         /* Relative click X offset inside window */
-drag_off_y:     .long 0         /* Relative click Y offset inside window */
-drag_orig_w:    .long 0         /* Window W at drag start */
-drag_orig_h:    .long 0         /* Window H at drag start */
-drag_start_x:   .long 0         /* Mouse Root X at drag start */
-drag_start_y:   .long 0         /* Mouse Root Y at drag start */
-menu_pending:   .byte 0         /* 1 when next MapRequest belongs to Mod+d launcher */
-mon_cur_ws:     .byte 0, 0      /* Currently visible workspace index per monitor */
+win_mru_id:       .long 0
+node_idx:         .long 0
+ev_q_head:        .long 0       /* Current read offset in event_queue */
+ev_q_tail:        .long 0       /* Total bytes available in event_queue */
+last_kill_win:    .long 0       /* Last window where kill was requested */
+menu_win:         .long 0       /* Floating menu window XID spawned by Mod+d */
+warp_win:         .long 0       /* != 0: bsp_arrange_node records this window's center */
+warp_x:           .long 0
+warp_y:           .long 0
+drag_win:         .long 0       /* Target window being moved or resized */
+drag_node:        .long 0       /* 32-bit leaf node pointer of window being dragged */
+drag_btn:         .long 0       /* 1 = Move (Button 1), 3 = Resize (Button 3) */
+drag_off_x:       .long 0       /* Relative click X offset inside window */
+drag_off_y:       .long 0       /* Relative click Y offset inside window */
+drag_orig_w:      .long 0       /* Window W at drag start */
+drag_orig_h:      .long 0       /* Window H at drag start */
+drag_start_x:     .long 0       /* Mouse Root X at drag start */
+drag_start_y:     .long 0       /* Mouse Root Y at drag start */
+free_node_head:   .long 0       /* O(1) recycled BSP node free-list head (32-bit ptr) */
+win_mru_node:     .long 0       /* MRU 32-bit leaf node pointer */
+bsp_roots:        .space 36     /* 9 x 4-byte 32-bit direct root node pointers */
+bsp_focuses:      .space 36     /* 9 x 4-byte 32-bit direct focused leaf pointers */
+
+win_hash_idx:     .space 64     /* 64-entry hash table 1-based node indices */
+menu_pending:     .byte 0       /* 1 when next MapRequest belongs to Mod+d launcher */
+mon_cur_ws:       .byte 0, 0    /* Currently visible workspace index per monitor */
 
 /*
- * Shared I/O Buffer (768 B) + event_queue (384 B = 12 events) + node_pool (2048 B = 64 nodes):
- * Setup reads up to 1024 B into in_buf safely overflow into adjacent event_queue before event_loop!
+ * Expanded Shared I/O Buffer (1680 B -> entire init_bar in 1 SYS_WRITE!)
+ * + event_queue (512 B = 16 events) + 16-byte node_pool (1024 B = 64 nodes):
  * Strict W^X ELF: 2 R-X pages (code+rodata) + 1 single 4 KB RW- page (.data + ALL .bss <= 4096 B)!
  */
 .align 16
 out_buf:
-in_buf:         .space 768
-event_queue:    .space 384      /* Buffer for up to 12 X11 events (32 bytes each) */
+in_buf:           .space 1680
+event_queue:      .space 512    /* Buffer for up to 16 X11 events (32 bytes each) */
 
-/* 64 nodes of 32 bytes = 2048 bytes (16-byte aligned for movdqa!) */
+/* 64 nodes of 16 bytes = 1024 bytes (16-byte aligned for movdqa, 4 nodes/cacheline!) */
 .align 16
-node_pool:      .space 2048
+node_pool:        .space 1024
