@@ -55,6 +55,7 @@
 .equ X_MAP_WINDOW,      8
 .equ X_GRAB_KEYBOARD,   31
 .equ X_QUERY_POINTER,   38
+.equ X_SET_INPUT_FOCUS, 42
 .equ X_OPEN_FONT,       45
 .equ X_CREATE_GC,       55
 .equ X_POLY_FILL_RECT,  70
@@ -63,6 +64,7 @@
 .equ X_GET_KBD_MAPPING, 101
 
 .equ EV_KEY_PRESS,      2
+.equ EV_BUTTON_PRESS,   4
 .equ EV_EXPOSE,         12
 
 /* ============================================================================
@@ -199,9 +201,9 @@ exec_argv:         .space 24
 termios_tmp:       .space 64
 getdents_buf:      .space 8192
 
-/* X11 Keymap (256 * 8 * 4 = 8192 bytes) */
+/* X11 Keymap (up to 32 KB in .bss) */
 .align 4
-keymap:            .space 8192
+keymap:            .space 32768
 
 /* X11 I/O buffers */
 .align 4
@@ -227,9 +229,9 @@ _start:
     call    load_items
     call    x11_connect
     call    x11_detect_active_monitor
-    call    x11_setup_ui
     call    x11_load_keymap
-    call    x11_grab_keyboard
+    call    x11_setup_ui
+    call    x11_focus_and_grab
     call    match_items
     call    draw_menu
 
@@ -247,6 +249,12 @@ event_loop:
     je      .L_on_expose
     cmp     eax, EV_KEY_PRESS
     je      .L_on_key
+    cmp     eax, EV_BUTTON_PRESS
+    je      .L_on_button
+    jmp     event_loop
+
+.L_on_button:
+    call    x11_focus_and_grab
     jmp     event_loop
 
 .L_on_expose:
@@ -907,7 +915,7 @@ x11_setup_ui:
     mov     dword ptr [rdi + 32], COL_NORM_BG
     mov     dword ptr [rdi + 36], COL_BORDER
     mov     dword ptr [rdi + 40], 1
-    mov     dword ptr [rdi + 44], 0x8001 /* KeyPressMask | ExposureMask */
+    mov     dword ptr [rdi + 44], 0x8005 /* KeyPressMask(1) | ButtonPressMask(4) | ExposureMask(0x8000) */
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_req_buf]
     mov     edx, 48
@@ -1010,18 +1018,17 @@ x11_load_keymap:
     mov     edx, 8
     call    write_exact
 
-    mov     edi, [rip + x_fd]
-    lea     rsi, [rip + x_rep_buf]
-    mov     edx, 32
-    call    read_exact
+    call    x11_read_reply
+    test    rax, rax
+    js      exit_fail
 
     movzx   eax, byte ptr [rip + x_rep_buf + 1]
     mov     [rip + x_syms_per_kc], eax
     mov     edx, [rip + x_rep_buf + 4]
     shl     edx, 2
-    cmp     edx, 8192
+    cmp     edx, 32768
     jle     .L_km_read
-    mov     edx, 8192
+    mov     edx, 32768
 .L_km_read:
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + keymap]
@@ -1029,9 +1036,47 @@ x11_load_keymap:
     ret
 
 /* ============================================================================
- * x11_grab_keyboard
+ * x11_read_reply - read 32-byte packets until a Reply (type == 1) arrives
  * ============================================================================ */
-x11_grab_keyboard:
+x11_read_reply:
+.L_rr_loop:
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_rep_buf]
+    mov     edx, 32
+    call    read_exact
+    test    rax, rax
+    js      .L_rr_err
+    movzx   eax, byte ptr [rip + x_rep_buf]
+    cmp     eax, 1
+    je      .L_rr_ok
+    cmp     eax, 0
+    je      .L_rr_err
+    jmp     .L_rr_loop
+.L_rr_ok:
+    xor     eax, eax
+    ret
+.L_rr_err:
+    mov     rax, -1
+    ret
+
+/* ============================================================================
+ * x11_focus_and_grab - SetInputFocus + GrabKeyboard (skipping stray events)
+ * ============================================================================ */
+x11_focus_and_grab:
+    /* SetInputFocus(revert_to=PointerRoot(1), focus=x_win, time=CurrentTime(0)) */
+    lea     rdi, [rip + x_req_buf]
+    mov     byte ptr [rdi], X_SET_INPUT_FOCUS
+    mov     byte ptr [rdi + 1], 1       /* RevertToPointerRoot */
+    mov     word ptr [rdi + 2], 3       /* 3 dwords = 12 bytes */
+    mov     eax, [rip + x_win]
+    mov     [rdi + 4], eax
+    mov     dword ptr [rdi + 8], 0      /* CurrentTime */
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_req_buf]
+    mov     edx, 12
+    call    write_exact
+
+    /* GrabKeyboard(owner_events=1, grab_window=x_win, CurrentTime, Async, Async) */
     lea     rdi, [rip + x_req_buf]
     mov     byte ptr [rdi], X_GRAB_KEYBOARD
     mov     byte ptr [rdi + 1], 1
@@ -1047,10 +1092,7 @@ x11_grab_keyboard:
     mov     edx, 16
     call    write_exact
 
-    mov     edi, [rip + x_fd]
-    lea     rsi, [rip + x_rep_buf]
-    mov     edx, 32
-    call    read_exact
+    call    x11_read_reply
     ret
 
 /* ============================================================================
