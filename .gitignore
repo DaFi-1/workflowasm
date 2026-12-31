@@ -1,5 +1,6 @@
 fiftasm
 fiwmasm
+fimenuasm
 *.o
 __pycache__/
 graphify-out/
