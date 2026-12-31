@@ -1,14 +1,21 @@
 /*
- * fimenuasm.asm - Pure x86_64 Assembly dmenu-5.4 rewrite
+ * fimenuasm.asm - Pure x86_64 Assembly dmenu-5.4 rewrite & script launcher
  *
  * Zero C, zero libc, zero external libraries.
  * Speaks raw X11 wire protocol over /tmp/.X11-unix/X<N> using Linux syscalls.
  *
- * Supported flags (dmenu-5.4 compatible):
- *   -b          appear at the bottom of the screen
- *   -i          match menu items case-insensitively
- *   -l <lines>  list items vertically with the given number of lines
- *   -p <prompt> prompt to be displayed to the left of the input field
+ * Features:
+ *   - Centered on the active monitor (Xinerama + QueryPointer aware)
+ *   - Editable MENU_W / MENU_H and 1px white border
+ *   - Top search bar with white cursor & 1px separator, vertical matches below
+ *   - Automatic $HOME/dotfiles/scripts/*.sh loader (excluding nviciod.sh) when
+ *     no items are piped on stdin; executes selected script detached via setsid.
+ *   - Standard dmenu mode when items are piped on stdin (prints selection to stdout).
+ *
+ * Supported flags:
+ *   -i          match menu items case-insensitively (default on in script mode)
+ *   -l <lines>  override number of visible match lines
+ *   -p <prompt> prompt displayed on the left of the search field
  *   -v          print version and exit
  */
 
@@ -16,152 +23,196 @@
 .intel_syntax noprefix
 
 /* Linux x86_64 syscalls */
-.equ SYS_READ,    0
-.equ SYS_WRITE,   1
-.equ SYS_CLOSE,   3
-.equ SYS_POLL,    7
-.equ SYS_MMAP,    9
-.equ SYS_SOCKET,  41
-.equ SYS_CONNECT, 42
-.equ SYS_EXIT,    60
+.equ SYS_READ,       0
+.equ SYS_WRITE,      1
+.equ SYS_OPEN,       2
+.equ SYS_CLOSE,      3
+.equ SYS_MMAP,       9
+.equ SYS_IOCTL,      16
+.equ SYS_DUP2,       33
+.equ SYS_SOCKET,     41
+.equ SYS_CONNECT,    42
+.equ SYS_FORK,       57
+.equ SYS_EXECVE,     59
+.equ SYS_EXIT,       60
+.equ SYS_SETSID,     112
+.equ SYS_GETDENTS64, 217
 
-.equ AF_UNIX,     1
-.equ SOCK_STREAM, 1
-.equ PROT_READ,   1
-.equ PROT_WRITE,  2
-.equ MAP_PRIVATE, 2
-.equ MAP_ANON,    0x20
+.equ O_RDONLY,       0
+.equ O_RDWR,         2
+.equ O_DIRECTORY,    0x10000
+.equ TCGETS,         0x5401
 
-/* X11 constants */
+.equ AF_UNIX,        1
+.equ SOCK_STREAM,    1
+.equ PROT_READ,      1
+.equ PROT_WRITE,     2
+.equ MAP_PRIVATE,    2
+.equ MAP_ANON,       0x20
+
+/* X11 opcodes */
 .equ X_CREATE_WINDOW,   1
 .equ X_MAP_WINDOW,      8
 .equ X_GRAB_KEYBOARD,   31
-.equ X_UNGRAB_KEYBOARD, 32
+.equ X_QUERY_POINTER,   38
 .equ X_OPEN_FONT,       45
 .equ X_CREATE_GC,       55
 .equ X_POLY_FILL_RECT,  70
 .equ X_IMAGE_TEXT8,     76
+.equ X_QUERY_EXTENSION, 98
 .equ X_GET_KBD_MAPPING, 101
 
 .equ EV_KEY_PRESS,      2
 .equ EV_EXPOSE,         12
 
-/* Colors (dmenu-5.4 defaults + white border) */
-.equ COL_NORM_FG, 0xbbbbbb
-.equ COL_NORM_BG, 0x222222
-.equ COL_SEL_FG,  0xeeeeee
-.equ COL_SEL_BG,  0x005577
-.equ COL_BORDER,  0xffffff
+/* ============================================================================
+ * Editable Geometry & Theme Configuration
+ * ============================================================================ */
+.equ MENU_W,         400            /* window width in pixels */
+.equ MENU_H,         300            /* window height in pixels */
+.equ BORDER_PX,      1              /* 1px white border */
+.equ COL_BORDER,     0xffffff       /* border & separator color */
 
-/* Editable window geometry (centered) & layout constants */
-.equ MENU_W,      500
-.equ MENU_H,      300
-.equ BORDER_PX,   2
-.equ CHAR_W,      6
-.equ CHAR_H,      13
-.equ LINE_H,      20
-.equ TEXT_Y_OFF,  14
-.equ PAD_X,       8
+.equ COL_NORM_BG,    0x141414       /* list background */
+.equ COL_NORM_FG,    0xd0d0d0       /* list text */
+.equ COL_INPUT_BG,   0x1e1e1e       /* top search bar background */
+.equ COL_INPUT_FG,   0xffffff       /* search input text */
+.equ COL_SEL_BG,     0x005577       /* selected item background */
+.equ COL_SEL_FG,     0xffffff       /* selected item text */
+
+/* Font & row metrics (core X11 "fixed" 6x13 font) */
+.equ CHAR_W,         6
+.equ LINE_H,         22
+.equ INPUT_H,        26             /* top search field height */
+.equ TEXT_Y_OFF,     15
+.equ INPUT_Y_OFF,    17
+.equ PAD_X,          10
 
 /* Buffer sizes */
-.equ STDIN_CAP,   (1024 * 1024)     /* 1 MB stdin buffer */
-.equ MAX_ITEMS,   65536             /* max 65536 lines */
-.equ INPUT_CAP,   1024
+.equ STDIN_CAP,      (1024 * 1024)
+.equ MAX_ITEMS,      65536
+.equ INPUT_CAP,      1024
 
 /* X11 KeySyms */
-.equ XK_BackSpace, 0xff08
-.equ XK_Tab,       0xff09
-.equ XK_Return,    0xff0d
-.equ XK_Escape,    0xff1b
-.equ XK_Home,      0xff50
-.equ XK_Left,      0xff51
-.equ XK_Up,        0xff52
-.equ XK_Right,     0xff53
-.equ XK_Down,      0xff54
-.equ XK_End,       0xff57
-.equ XK_KP_Enter,  0xff8d
+.equ XK_BackSpace,   0xff08
+.equ XK_Tab,         0xff09
+.equ XK_Return,      0xff0d
+.equ XK_Escape,      0xff1b
+.equ XK_Home,        0xff50
+.equ XK_Left,        0xff51
+.equ XK_Up,          0xff52
+.equ XK_Right,       0xff53
+.equ XK_Down,        0xff54
+.equ XK_End,         0xff57
+.equ XK_KP_Enter,    0xff8d
 
 .section .rodata
-str_version:    .ascii "fimenuasm-5.4\n"
+str_version:       .ascii "fimenuasm-5.4\n"
 .equ str_version_len, . - str_version
 
-str_x11_prefix: .ascii "/tmp/.X11-unix/X"
+str_x11_prefix:    .ascii "/tmp/.X11-unix/X"
 .equ str_x11_prefix_len, . - str_x11_prefix
 
-str_font:       .ascii "fixed"
+str_font:          .ascii "fixed"
 .equ str_font_len, . - str_font
 
-str_display:    .ascii "DISPLAY="
+str_xinerama:      .ascii "XINERAMA"
+.equ str_xinerama_len, . - str_xinerama
+
+str_display:       .ascii "DISPLAY="
+str_home:          .ascii "HOME="
+str_scripts_1:     .asciz "/dotfiles/scripts"
+str_scripts_2:     .asciz "/.config/i3/scripts"
+str_nviciod:       .asciz "nviciod.sh"
+str_devnull:       .asciz "/dev/null"
+str_def_prompt:    .ascii "> "
+.equ str_def_prompt_len, . - str_def_prompt
 
 .section .data
 .align 4
-x_fd:           .long -1
-x_screen_w:     .long 800
-x_screen_h:     .long 600
-x_min_keycode:  .long 8
-x_max_keycode:  .long 255
-x_win_w:        .long MENU_W
-x_win_h:        .long MENU_H
+x_fd:              .long -1
+x_screen_w:        .long 800
+x_screen_h:        .long 600
+x_mon_x:           .long 0
+x_mon_y:           .long 0
+x_mon_w:           .long 800
+x_mon_h:           .long 600
+x_min_keycode:     .long 8
+x_max_keycode:     .long 255
+x_win_w:           .long MENU_W
+x_win_h:           .long MENU_H
 
 .section .bss
 .align 8
-argc:           .quad 0
-argv:           .quad 0
-envp:           .quad 0
+argc:              .quad 0
+argv:              .quad 0
+envp:              .quad 0
+home_dir:          .quad 0
 
-/* CLI options */
-opt_bottom:     .byte 0
-opt_icase:      .byte 0
+/* CLI & mode state */
+opt_icase:         .byte 0
+script_mode:       .byte 0
 .align 4
-opt_lines:      .long 0
+opt_lines:         .long 0
 .align 8
-opt_prompt:     .quad 0
-opt_prompt_len: .long 0
+opt_prompt:        .quad 0
+opt_prompt_len:    .long 0
 .align 4
 
-/* X11 connection state */
-x_rid_base:     .long 0
-x_rid_next:     .long 0
-x_root:         .long 0
-x_visual:       .long 0
-x_syms_per_kc:  .long 0
+/* X11 state */
+x_rid_base:        .long 0
+x_rid_next:        .long 0
+x_root:            .long 0
+x_visual:          .long 0
+x_syms_per_kc:     .long 0
+x_win:             .long 0
+x_font:            .long 0
+x_gc_bg_norm:      .long 0
+x_gc_bg_input:     .long 0
+x_gc_bg_sel:       .long 0
+x_gc_border:       .long 0
+x_gc_txt_norm:     .long 0
+x_gc_txt_input:    .long 0
+x_gc_txt_sel:      .long 0
 
-x_win:          .long 0
-x_font:         .long 0
-x_gc_norm:      .long 0
-x_gc_sel:       .long 0
-
-/* Data pointers */
+/* Items & matches */
 .align 8
-stdin_buf:      .quad 0
-stdin_len:      .quad 0
-items_ptr:      .quad 0             /* array of char* */
-items_cnt:      .long 0
+stdin_buf:         .quad 0
+stdin_len:         .quad 0
+items_ptr:         .quad 0
+items_cnt:         .long 0
 .align 8
-matches_ptr:    .quad 0             /* array of char* */
-matches_cnt:    .long 0
-sel_idx:        .long 0
-scroll_idx:     .long 0
+matches_ptr:       .quad 0
+matches_cnt:       .long 0
+sel_idx:           .long 0
+scroll_idx:        .long 0
 
-/* Input line */
-input_buf:      .space INPUT_CAP
-input_len:      .long 0
-cursor_pos:     .long 0
+/* Input buffer */
+input_buf:         .space INPUT_CAP
+input_len:         .long 0
+cursor_pos:        .long 0
 
-/* X11 Keymap (256 * 8 * 4 bytes = 8192 bytes) */
+/* Script directory & exec path buffers */
+scripts_dir:       .space 512
+exec_path:         .space 1024
+exec_argv:         .space 24
+termios_tmp:       .space 64
+getdents_buf:      .space 8192
+
+/* X11 Keymap (256 * 8 * 4 = 8192 bytes) */
 .align 4
-keymap:         .space 8192
+keymap:            .space 8192
 
-/* X11 I/O scratch buffers */
+/* X11 I/O buffers */
 .align 4
-x_req_buf:      .space 4096
-x_rep_buf:      .space 16384
-sockaddr_un:    .space 110
+x_req_buf:         .space 4096
+x_rep_buf:         .space 16384
+sockaddr_un:       .space 110
 
 .section .text
 
 /* ============================================================================
- * _start(argc, argv, envp)
+ * _start
  * ============================================================================ */
 _start:
     mov     rax, [rsp]
@@ -172,8 +223,10 @@ _start:
     mov     [rip + envp], rcx
 
     call    parse_args
-    call    read_stdin
+    call    alloc_buffers
+    call    load_items
     call    x11_connect
+    call    x11_detect_active_monitor
     call    x11_setup_ui
     call    x11_load_keymap
     call    x11_grab_keyboard
@@ -181,7 +234,6 @@ _start:
     call    draw_menu
 
 event_loop:
-    /* Read 32-byte X11 event */
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_rep_buf]
     mov     edx, 32
@@ -198,7 +250,7 @@ event_loop:
     jmp     event_loop
 
 .L_on_expose:
-    cmp     byte ptr [rip + x_rep_buf + 30], 0  /* count == 0? */
+    cmp     byte ptr [rip + x_rep_buf + 30], 0
     jne     event_loop
     call    draw_menu
     jmp     event_loop
@@ -211,7 +263,7 @@ event_loop:
  * parse_args
  * ============================================================================ */
 parse_args:
-    mov     r12, 1                      /* i = 1 */
+    mov     r12, 1
     mov     r13, [rip + argc]
     mov     r14, [rip + argv]
 .L_arg_loop:
@@ -224,8 +276,6 @@ parse_args:
     cmp     byte ptr [rdi + 2], 0
     jne     .L_arg_next
 
-    cmp     al, 'b'
-    je      .L_flag_b
     cmp     al, 'i'
     je      .L_flag_i
     cmp     al, 'v'
@@ -236,9 +286,6 @@ parse_args:
     je      .L_flag_p
     jmp     .L_arg_next
 
-.L_flag_b:
-    mov     byte ptr [rip + opt_bottom], 1
-    jmp     .L_arg_next
 .L_flag_i:
     mov     byte ptr [rip + opt_icase], 1
     jmp     .L_arg_next
@@ -274,10 +321,9 @@ parse_args:
     ret
 
 /* ============================================================================
- * read_stdin - mmap buffers, read all of fd 0, split by '\n'
+ * alloc_buffers - mmap stdin/string pool, items_ptr, matches_ptr
  * ============================================================================ */
-read_stdin:
-    /* mmap stdin_buf (1 MB) */
+alloc_buffers:
     xor     edi, edi
     mov     esi, STDIN_CAP
     mov     edx, PROT_READ | PROT_WRITE
@@ -288,7 +334,6 @@ read_stdin:
     syscall
     mov     [rip + stdin_buf], rax
 
-    /* mmap items_ptr (512 KB) */
     xor     edi, edi
     mov     esi, MAX_ITEMS * 8
     mov     edx, PROT_READ | PROT_WRITE
@@ -299,7 +344,6 @@ read_stdin:
     syscall
     mov     [rip + items_ptr], rax
 
-    /* mmap matches_ptr (512 KB) */
     xor     edi, edi
     mov     esi, MAX_ITEMS * 8
     mov     edx, PROT_READ | PROT_WRITE
@@ -309,17 +353,31 @@ read_stdin:
     mov     eax, SYS_MMAP
     syscall
     mov     [rip + matches_ptr], rax
+    ret
 
-    /* read loop */
+/* ============================================================================
+ * load_items - if stdin is a pipe with data, read it; else load $HOME/dotfiles/scripts
+ * ============================================================================ */
+load_items:
+    /* Check if fd 0 is a TTY via ioctl(0, TCGETS, &termios_tmp) */
+    xor     edi, edi
+    mov     esi, TCGETS
+    lea     rdx, [rip + termios_tmp]
+    mov     eax, SYS_IOCTL
+    syscall
+    test    rax, rax
+    jz      load_scripts_dir            /* fd 0 is a TTY -> script launcher mode */
+
+    /* Read from stdin pipe */
     mov     r12, [rip + stdin_buf]
-    xor     r13, r13                    /* total bytes */
+    xor     r13, r13
 .L_read_loop:
     mov     eax, STDIN_CAP - 1
     sub     eax, r13d
     jle     .L_read_eof
     mov     edx, eax
     lea     rsi, [r12 + r13]
-    xor     edi, edi                    /* fd 0 */
+    xor     edi, edi
     mov     eax, SYS_READ
     syscall
     test    rax, rax
@@ -328,17 +386,17 @@ read_stdin:
     jmp     .L_read_loop
 
 .L_read_eof:
+    test    r13, r13
+    jz      load_scripts_dir            /* empty stdin (e.g. /dev/null) -> script launcher mode */
+
     mov     byte ptr [r12 + r13], 0
     mov     [rip + stdin_len], r13
 
-    /* Split into lines */
-    xor     ebx, ebx                    /* count */
+    /* Split lines */
+    xor     ebx, ebx
     mov     r14, [rip + items_ptr]
-    test    r13, r13
-    jz      .L_split_done
-
-    mov     rsi, r12                    /* current line start */
-    xor     rcx, rcx                    /* idx */
+    mov     rsi, r12
+    xor     rcx, rcx
 .L_split_loop:
     cmp     rcx, r13
     jge     .L_split_tail
@@ -353,10 +411,7 @@ read_stdin:
 .L_split_next:
     inc     rcx
     jmp     .L_split_loop
-
 .L_split_tail:
-    cmp     rsi, r12
-    jb      .L_split_done
     lea     rax, [r12 + r13]
     cmp     rsi, rax
     jae     .L_split_done
@@ -369,12 +424,176 @@ read_stdin:
     ret
 
 /* ============================================================================
- * x11_connect - connect to /tmp/.X11-unix/X<N> and read setup reply
+ * load_scripts_dir - scan $HOME/dotfiles/scripts (or ~/.config/i3/scripts)
+ * ============================================================================ */
+load_scripts_dir:
+    mov     byte ptr [rip + script_mode], 1
+    mov     byte ptr [rip + opt_icase], 1
+    cmp     qword ptr [rip + opt_prompt], 0
+    jne     .L_lsd_find_home
+    lea     rax, [rip + str_def_prompt]
+    mov     [rip + opt_prompt], rax
+    mov     dword ptr [rip + opt_prompt_len], str_def_prompt_len
+
+.L_lsd_find_home:
+    mov     r12, [rip + envp]
+.L_home_loop:
+    mov     rdi, [r12]
+    test    rdi, rdi
+    jz      .L_lsd_done
+    lea     rsi, [rip + str_home]
+    mov     ecx, 5
+    repe    cmpsb
+    je      .L_home_found
+    add     r12, 8
+    jmp     .L_home_loop
+
+.L_home_found:
+    mov     [rip + home_dir], rdi
+
+    /* Try $HOME/dotfiles/scripts */
+    lea     rdi, [rip + scripts_dir]
+    mov     rsi, [rip + home_dir]
+    call    strcpy_end
+    lea     rsi, [rip + str_scripts_1]
+    call    strcpy_end
+
+    lea     rdi, [rip + scripts_dir]
+    mov     esi, O_RDONLY | O_DIRECTORY
+    xor     edx, edx
+    mov     eax, SYS_OPEN
+    syscall
+    test    rax, rax
+    jns     .L_dir_open_ok
+
+    /* Fallback $HOME/.config/i3/scripts */
+    lea     rdi, [rip + scripts_dir]
+    mov     rsi, [rip + home_dir]
+    call    strcpy_end
+    lea     rsi, [rip + str_scripts_2]
+    call    strcpy_end
+
+    lea     rdi, [rip + scripts_dir]
+    mov     esi, O_RDONLY | O_DIRECTORY
+    xor     edx, edx
+    mov     eax, SYS_OPEN
+    syscall
+    test    rax, rax
+    js      .L_lsd_done
+
+.L_dir_open_ok:
+    mov     r12d, eax                   /* dir_fd */
+    mov     r13, [rip + stdin_buf]      /* string pool write ptr */
+    mov     r14, [rip + items_ptr]
+    xor     r15d, r15d                  /* count */
+
+.L_getdents_loop:
+    mov     edi, r12d
+    lea     rsi, [rip + getdents_buf]
+    mov     edx, 8192
+    mov     eax, SYS_GETDENTS64
+    syscall
+    test    rax, rax
+    jle     .L_getdents_done
+
+    mov     rcx, rax                    /* bytes read */
+    xor     rbx, rbx                    /* offset */
+.L_ent_loop:
+    cmp     rbx, rcx
+    jge     .L_getdents_loop
+    lea     rsi, [rip + getdents_buf]
+    add     rsi, rbx
+    movzx   edx, word ptr [rsi + 16]    /* d_reclen */
+    push    rcx
+    push    rdx
+    lea     rdi, [rsi + 19]             /* d_name */
+
+    /* Skip "." and ".." */
+    cmp     byte ptr [rdi], '.'
+    je      .L_ent_skip
+
+    /* Check ends with ".sh" */
+    push    rdi
+    call    strlen
+    pop     rdi
+    cmp     eax, 4
+    jl      .L_ent_skip
+    cmp     byte ptr [rdi + rax - 3], '.'
+    jne     .L_ent_skip
+    cmp     byte ptr [rdi + rax - 2], 's'
+    jne     .L_ent_skip
+    cmp     byte ptr [rdi + rax - 1], 'h'
+    jne     .L_ent_skip
+
+    /* Skip "nviciod.sh" */
+    push    rdi
+    lea     rsi, [rip + str_nviciod]
+    call    strcmp
+    pop     rdi
+    test    eax, eax
+    jz      .L_ent_skip
+
+    /* Copy name into string pool */
+    cmp     r15d, MAX_ITEMS
+    jge     .L_ent_skip
+    mov     [r14 + r15*8], r13
+    inc     r15d
+    mov     rsi, rdi
+    mov     rdi, r13
+    call    strcpy_end
+    inc     rdi                         /* past NUL */
+    mov     r13, rdi
+
+.L_ent_skip:
+    pop     rdx
+    pop     rcx
+    add     rbx, rdx
+    jmp     .L_ent_loop
+
+.L_getdents_done:
+    mov     edi, r12d
+    mov     eax, SYS_CLOSE
+    syscall
+    mov     [rip + items_cnt], r15d
+
+    /* Sort items alphabetically (insertion sort) */
+    cmp     r15d, 2
+    jl      .L_lsd_done
+    mov     ebx, 1                      /* i = 1 */
+.L_sort_outer:
+    cmp     ebx, r15d
+    jge     .L_lsd_done
+    mov     r12, [r14 + rbx*8]          /* key */
+    mov     ecx, ebx
+    dec     ecx                         /* j = i - 1 */
+.L_sort_inner:
+    test    ecx, ecx
+    js      .L_sort_place
+    mov     rdi, [r14 + rcx*8]
+    mov     rsi, r12
+    push    rcx
+    call    strcmp
+    pop     rcx
+    test    eax, eax
+    jle     .L_sort_place
+    mov     rdx, [r14 + rcx*8]
+    mov     [r14 + rcx*8 + 8], rdx
+    dec     ecx
+    jmp     .L_sort_inner
+.L_sort_place:
+    mov     [r14 + rcx*8 + 8], r12
+    inc     ebx
+    jmp     .L_sort_outer
+
+.L_lsd_done:
+    ret
+
+/* ============================================================================
+ * x11_connect
  * ============================================================================ */
 x11_connect:
-    /* Find DISPLAY= in envp */
     mov     r12, [rip + envp]
-    xor     r13d, r13d                  /* default display = "0" */
+    xor     r13d, r13d
 .L_env_loop:
     mov     rdi, [r12]
     test    rdi, rdi
@@ -386,7 +605,6 @@ x11_connect:
     add     r12, 8
     jmp     .L_env_loop
 .L_env_found:
-    /* rdi points right after "DISPLAY=" */
 .L_find_colon:
     movzx   eax, byte ptr [rdi]
     test    al, al
@@ -397,10 +615,9 @@ x11_connect:
     jmp     .L_find_colon
 .L_got_colon:
     inc     rdi
-    mov     r13, rdi                    /* display number string */
+    mov     r13, rdi
 .L_env_done:
 
-    /* Build sockaddr_un */
     lea     rdi, [rip + sockaddr_un]
     mov     word ptr [rdi], AF_UNIX
     add     rdi, 2
@@ -425,9 +642,8 @@ x11_connect:
     mov     byte ptr [rdi], 0
     lea     rax, [rip + sockaddr_un]
     sub     rdi, rax
-    mov     r14, rdi                    /* addrlen */
+    mov     r14, rdi
 
-    /* socket(AF_UNIX, SOCK_STREAM, 0) */
     mov     edi, AF_UNIX
     mov     esi, SOCK_STREAM
     xor     edx, edx
@@ -437,7 +653,6 @@ x11_connect:
     js      exit_fail
     mov     [rip + x_fd], eax
 
-    /* connect */
     mov     edi, eax
     lea     rsi, [rip + sockaddr_un]
     mov     rdx, r14
@@ -446,16 +661,14 @@ x11_connect:
     test    rax, rax
     js      exit_fail
 
-    /* Send X11 setup request (12 bytes: 'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0) */
     lea     rdi, [rip + x_req_buf]
-    mov     dword ptr [rdi], 0x000b006c /* 'l', 0, major=11 */
+    mov     dword ptr [rdi], 0x000b006c
     mov     qword ptr [rdi + 4], 0
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_req_buf]
     mov     edx, 12
     call    write_exact
 
-    /* Read 8-byte setup header */
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_rep_buf]
     mov     edx, 8
@@ -463,7 +676,6 @@ x11_connect:
     cmp     byte ptr [rip + x_rep_buf], 1
     jne     exit_fail
 
-    /* Read remaining setup data: word at +6 is length in 4-byte units */
     movzx   edx, word ptr [rip + x_rep_buf + 6]
     shl     edx, 2
     cmp     edx, 16384
@@ -472,33 +684,148 @@ x11_connect:
     lea     rsi, [rip + x_rep_buf + 8]
     call    read_exact
 
-    /* Parse setup fields (offsets relative to x_rep_buf + 8) */
     lea     rbx, [rip + x_rep_buf + 8]
-    mov     eax, [rbx + 4]              /* resource_id_base */
+    mov     eax, [rbx + 4]
     mov     [rip + x_rid_base], eax
     mov     [rip + x_rid_next], eax
-    movzx   eax, byte ptr [rbx + 26]    /* min_keycode */
+    movzx   eax, byte ptr [rbx + 26]
     mov     [rip + x_min_keycode], eax
-    movzx   eax, byte ptr [rbx + 27]    /* max_keycode */
+    movzx   eax, byte ptr [rbx + 27]
     mov     [rip + x_max_keycode], eax
 
-    /* Skip vendor (len at +16, padded to 4) + formats (num at +21 * 8) */
     movzx   ecx, word ptr [rbx + 16]
     add     ecx, 3
     and     ecx, ~3
     movzx   eax, byte ptr [rbx + 21]
     shl     eax, 3
     lea     rsi, [rbx + 32 + rcx]
-    add     rsi, rax                    /* rsi -> Screen[0] */
+    add     rsi, rax
 
-    mov     eax, [rsi + 0]              /* root */
+    mov     eax, [rsi + 0]
     mov     [rip + x_root], eax
-    movzx   eax, word ptr [rsi + 20]    /* width_in_pixels */
+    movzx   eax, word ptr [rsi + 20]
     mov     [rip + x_screen_w], eax
-    movzx   eax, word ptr [rsi + 22]    /* height_in_pixels */
+    mov     [rip + x_mon_w], eax
+    movzx   eax, word ptr [rsi + 22]
     mov     [rip + x_screen_h], eax
-    mov     eax, [rsi + 32]             /* root_visual */
+    mov     [rip + x_mon_h], eax
+    mov     eax, [rsi + 32]
     mov     [rip + x_visual], eax
+    ret
+
+/* ============================================================================
+ * x11_detect_active_monitor - Xinerama + QueryPointer to center on active monitor
+ * ============================================================================ */
+x11_detect_active_monitor:
+    /* 1. QueryPointer(root) */
+    lea     rdi, [rip + x_req_buf]
+    mov     byte ptr [rdi], X_QUERY_POINTER
+    mov     byte ptr [rdi + 1], 0
+    mov     word ptr [rdi + 2], 2
+    mov     eax, [rip + x_root]
+    mov     [rdi + 4], eax
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_req_buf]
+    mov     edx, 8
+    call    write_exact
+
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_rep_buf]
+    mov     edx, 32
+    call    read_exact
+    movsx   r12d, word ptr [rip + x_rep_buf + 20] /* ptr_x */
+    movsx   r13d, word ptr [rip + x_rep_buf + 22] /* ptr_y */
+
+    /* 2. QueryExtension("XINERAMA") */
+    lea     rdi, [rip + x_req_buf]
+    mov     byte ptr [rdi], X_QUERY_EXTENSION
+    mov     byte ptr [rdi + 1], 0
+    mov     word ptr [rdi + 2], 4       /* (8 + 8)/4 = 4 dwords */
+    mov     word ptr [rdi + 4], str_xinerama_len
+    mov     word ptr [rdi + 6], 0
+    mov     rax, qword ptr [rip + str_xinerama]
+    mov     [rdi + 8], rax
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_req_buf]
+    mov     edx, 16
+    call    write_exact
+
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_rep_buf]
+    mov     edx, 32
+    call    read_exact
+    cmp     byte ptr [rip + x_rep_buf + 8], 1     /* present? */
+    jne     .L_mon_done
+    movzx   eax, byte ptr [rip + x_rep_buf + 9]   /* major_opcode */
+
+    /* 3. XineramaQueryScreens (minor = 5) */
+    lea     rdi, [rip + x_req_buf]
+    mov     [rdi], al
+    mov     byte ptr [rdi + 1], 5
+    mov     word ptr [rdi + 2], 1
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_req_buf]
+    mov     edx, 4
+    call    write_exact
+
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_rep_buf]
+    mov     edx, 32
+    call    read_exact
+    mov     r14d, [rip + x_rep_buf + 8]           /* number of screens */
+    mov     edx, [rip + x_rep_buf + 4]            /* reply extra dwords */
+    shl     edx, 2
+    test    edx, edx
+    jle     .L_mon_done
+    cmp     edx, 4096
+    jg      .L_mon_done
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_rep_buf + 32]
+    call    read_exact
+
+    /* Find screen containing (ptr_x, ptr_y) */
+    xor     ebx, ebx
+    lea     rsi, [rip + x_rep_buf + 32]
+.L_mon_loop:
+    cmp     ebx, r14d
+    jge     .L_mon_fallback
+    movsx   eax, word ptr [rsi + 0]     /* mx */
+    movsx   ecx, word ptr [rsi + 2]     /* my */
+    movzx   edx, word ptr [rsi + 4]     /* mw */
+    movzx   r8d, word ptr [rsi + 6]     /* mh */
+    cmp     r12d, eax
+    jl      .L_mon_next
+    lea     r9d, [eax + edx]
+    cmp     r12d, r9d
+    jge     .L_mon_next
+    cmp     r13d, ecx
+    jl      .L_mon_next
+    lea     r9d, [ecx + r8d]
+    cmp     r13d, r9d
+    jge     .L_mon_next
+    mov     [rip + x_mon_x], eax
+    mov     [rip + x_mon_y], ecx
+    mov     [rip + x_mon_w], edx
+    mov     [rip + x_mon_h], r8d
+    ret
+.L_mon_next:
+    add     rsi, 8
+    inc     ebx
+    jmp     .L_mon_loop
+
+.L_mon_fallback:
+    test    r14d, r14d
+    jle     .L_mon_done
+    lea     rsi, [rip + x_rep_buf + 32]
+    movsx   eax, word ptr [rsi + 0]
+    movsx   ecx, word ptr [rsi + 2]
+    movzx   edx, word ptr [rsi + 4]
+    movzx   r8d, word ptr [rsi + 6]
+    mov     [rip + x_mon_x], eax
+    mov     [rip + x_mon_y], ecx
+    mov     [rip + x_mon_w], edx
+    mov     [rip + x_mon_h], r8d
+.L_mon_done:
     ret
 
 /* ============================================================================
@@ -510,7 +837,7 @@ x11_alloc_id:
     ret
 
 /* ============================================================================
- * x11_setup_ui - OpenFont, CreateWindow, CreateGC (norm & sel), MapWindow
+ * x11_setup_ui
  * ============================================================================ */
 x11_setup_ui:
     /* 1. OpenFont("fixed") */
@@ -519,7 +846,7 @@ x11_setup_ui:
     lea     rdi, [rip + x_req_buf]
     mov     byte ptr [rdi], X_OPEN_FONT
     mov     byte ptr [rdi + 1], 0
-    mov     word ptr [rdi + 2], 5       /* (12 + 5 + 3)/4 = 5 dwords */
+    mov     word ptr [rdi + 2], 5
     mov     [rdi + 4], eax
     mov     word ptr [rdi + 8], str_font_len
     mov     word ptr [rdi + 10], 0
@@ -540,62 +867,93 @@ x11_setup_ui:
     mov     eax, [rip + opt_lines]
     test    eax, eax
     jg      .L_lines_set
-    mov     eax, (MENU_H - LINE_H) / LINE_H
+    mov     eax, (MENU_H - INPUT_H - 1) / LINE_H
     mov     [rip + opt_lines], eax
     mov     dword ptr [rip + x_win_h], MENU_H
     jmp     .L_geom_ok
 .L_lines_set:
-    inc     eax
     imul    eax, LINE_H
+    add     eax, INPUT_H + 1
     mov     [rip + x_win_h], eax
 .L_geom_ok:
-    mov     r11d, [rip + x_screen_w]
+    mov     r11d, [rip + x_mon_w]
     sub     r11d, MENU_W
-    shr     r11d, 1                     /* x = (screen_w - MENU_W) / 2 */
-    mov     r12d, [rip + x_screen_h]
+    sar     r11d, 1
+    add     r11d, [rip + x_mon_x]       /* win_x */
+    mov     r12d, [rip + x_mon_h]
     sub     r12d, [rip + x_win_h]
-    shr     r12d, 1                     /* y = (screen_h - x_win_h) / 2 */
+    sar     r12d, 1
+    add     r12d, [rip + x_mon_y]       /* win_y */
 
-    /* 3. CreateWindow (centered, white border, override_redirect=1) */
+    /* 3. CreateWindow (centered, 1px white border, override_redirect=1) */
     call    x11_alloc_id
     mov     [rip + x_win], eax
     lea     rdi, [rip + x_req_buf]
     mov     byte ptr [rdi], X_CREATE_WINDOW
-    mov     byte ptr [rdi + 1], 0       /* CopyFromParent depth */
-    mov     word ptr [rdi + 2], 12      /* 8 + 4 value dwords = 12 */
-    mov     [rdi + 4], eax              /* wid */
+    mov     byte ptr [rdi + 1], 0
+    mov     word ptr [rdi + 2], 12
+    mov     [rdi + 4], eax
     mov     ecx, [rip + x_root]
-    mov     [rdi + 8], ecx              /* parent */
-    mov     [rdi + 12], r11w            /* x */
-    mov     [rdi + 14], r12w            /* y */
-    mov     word ptr [rdi + 16], MENU_W /* width */
+    mov     [rdi + 8], ecx
+    mov     [rdi + 12], r11w
+    mov     [rdi + 14], r12w
+    mov     word ptr [rdi + 16], MENU_W
     mov     ecx, [rip + x_win_h]
-    mov     [rdi + 18], cx              /* height */
-    mov     word ptr [rdi + 20], BORDER_PX /* border_width */
+    mov     [rdi + 18], cx
+    mov     word ptr [rdi + 20], BORDER_PX
     mov     word ptr [rdi + 22], 1      /* InputOutput */
     mov     ecx, [rip + x_visual]
-    mov     [rdi + 24], ecx             /* visual */
-    /* value-mask: BackPixel(2) | BorderPixel(8) | OverrideRedirect(0x200) | EventMask(0x800) = 0x0a0a */
-    mov     dword ptr [rdi + 28], 0x0a0a
+    mov     [rdi + 24], ecx
+    mov     dword ptr [rdi + 28], 0x0a0a /* BackPixel|BorderPixel|OverrideRedirect|EventMask */
     mov     dword ptr [rdi + 32], COL_NORM_BG
     mov     dword ptr [rdi + 36], COL_BORDER
-    mov     dword ptr [rdi + 40], 1     /* override_redirect = True */
-    mov     dword ptr [rdi + 44], 0x8001 /* KeyPressMask(1) | ExposureMask(0x8000) */
+    mov     dword ptr [rdi + 40], 1
+    mov     dword ptr [rdi + 44], 0x8001 /* KeyPressMask | ExposureMask */
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_req_buf]
     mov     edx, 48
     call    write_exact
 
-    /* 4. CreateGC norm (fg=COL_NORM_FG, bg=COL_NORM_BG, font=x_font) */
+    /* 4. Create GCs for fills (PolyFillRectangle uses Foreground!) */
     call    x11_alloc_id
-    mov     [rip + x_gc_norm], eax
+    mov     [rip + x_gc_bg_norm], eax
+    mov     esi, COL_NORM_BG
+    mov     edx, COL_NORM_BG
+    call    x11_create_gc
+
+    call    x11_alloc_id
+    mov     [rip + x_gc_bg_input], eax
+    mov     esi, COL_INPUT_BG
+    mov     edx, COL_INPUT_BG
+    call    x11_create_gc
+
+    call    x11_alloc_id
+    mov     [rip + x_gc_bg_sel], eax
+    mov     esi, COL_SEL_BG
+    mov     edx, COL_SEL_BG
+    call    x11_create_gc
+
+    call    x11_alloc_id
+    mov     [rip + x_gc_border], eax
+    mov     esi, COL_BORDER
+    mov     edx, COL_BORDER
+    call    x11_create_gc
+
+    /* 5. Create GCs for text (ImageText8 uses Foreground + Background + Font) */
+    call    x11_alloc_id
+    mov     [rip + x_gc_txt_norm], eax
     mov     esi, COL_NORM_FG
     mov     edx, COL_NORM_BG
     call    x11_create_gc
 
-    /* 5. CreateGC sel (fg=COL_SEL_FG, bg=COL_SEL_BG, font=x_font) */
     call    x11_alloc_id
-    mov     [rip + x_gc_sel], eax
+    mov     [rip + x_gc_txt_input], eax
+    mov     esi, COL_INPUT_FG
+    mov     edx, COL_INPUT_BG
+    call    x11_create_gc
+
+    call    x11_alloc_id
+    mov     [rip + x_gc_txt_sel], eax
     mov     esi, COL_SEL_FG
     mov     edx, COL_SEL_BG
     call    x11_create_gc
@@ -618,12 +976,11 @@ x11_create_gc:
     lea     rdi, [rip + x_req_buf]
     mov     byte ptr [rdi], X_CREATE_GC
     mov     byte ptr [rdi + 1], 0
-    mov     word ptr [rdi + 2], 7       /* 4 + 3 value dwords */
+    mov     word ptr [rdi + 2], 7
     mov     [rdi + 4], eax
     mov     ecx, [rip + x_win]
     mov     [rdi + 8], ecx
-    /* mask: Foreground(4) | Background(8) | Font(0x4000) = 0x400c */
-    mov     dword ptr [rdi + 12], 0x400c
+    mov     dword ptr [rdi + 12], 0x400c /* Foreground|Background|Font */
     mov     [rdi + 16], esi
     mov     [rdi + 20], edx
     mov     ecx, [rip + x_font]
@@ -635,7 +992,7 @@ x11_create_gc:
     ret
 
 /* ============================================================================
- * x11_load_keymap - GetKeyboardMapping
+ * x11_load_keymap
  * ============================================================================ */
 x11_load_keymap:
     lea     rdi, [rip + x_req_buf]
@@ -654,15 +1011,14 @@ x11_load_keymap:
     mov     edx, 8
     call    write_exact
 
-    /* Read 32-byte reply header */
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_rep_buf]
     mov     edx, 32
     call    read_exact
 
-    movzx   eax, byte ptr [rip + x_rep_buf + 1] /* keysyms_per_keycode */
+    movzx   eax, byte ptr [rip + x_rep_buf + 1]
     mov     [rip + x_syms_per_kc], eax
-    mov     edx, [rip + x_rep_buf + 4]          /* length in dwords */
+    mov     edx, [rip + x_rep_buf + 4]
     shl     edx, 2
     cmp     edx, 8192
     jle     .L_km_read
@@ -679,20 +1035,19 @@ x11_load_keymap:
 x11_grab_keyboard:
     lea     rdi, [rip + x_req_buf]
     mov     byte ptr [rdi], X_GRAB_KEYBOARD
-    mov     byte ptr [rdi + 1], 1       /* owner_events = True */
+    mov     byte ptr [rdi + 1], 1
     mov     word ptr [rdi + 2], 4
     mov     eax, [rip + x_win]
-    mov     [rdi + 4], eax              /* grab_window */
-    mov     dword ptr [rdi + 8], 0      /* CurrentTime */
-    mov     byte ptr [rdi + 12], 1      /* pointer_mode = Async */
-    mov     byte ptr [rdi + 13], 1      /* keyboard_mode = Async */
+    mov     [rdi + 4], eax
+    mov     dword ptr [rdi + 8], 0
+    mov     byte ptr [rdi + 12], 1
+    mov     byte ptr [rdi + 13], 1
     mov     word ptr [rdi + 14], 0
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_req_buf]
     mov     edx, 16
     call    write_exact
 
-    /* Consume 32-byte GrabKeyboard reply */
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_rep_buf]
     mov     edx, 32
@@ -700,19 +1055,18 @@ x11_grab_keyboard:
     ret
 
 /* ============================================================================
- * match_items - filter items_ptr by space-separated tokens in input_buf
+ * match_items
  * ============================================================================ */
 match_items:
     mov     r12, [rip + items_ptr]
     mov     r13, [rip + matches_ptr]
     mov     r14d, [rip + items_cnt]
-    xor     r15d, r15d                  /* matches_cnt = 0 */
-    xor     ebx, ebx                    /* i = 0 */
-
+    xor     r15d, r15d
+    xor     ebx, ebx
 .L_match_loop:
     cmp     ebx, r14d
     jge     .L_match_done
-    mov     rdi, [r12 + rbx*8]          /* item */
+    mov     rdi, [r12 + rbx*8]
     call    item_matches_input
     test    eax, eax
     jz      .L_match_next
@@ -722,21 +1076,19 @@ match_items:
 .L_match_next:
     inc     ebx
     jmp     .L_match_loop
-
 .L_match_done:
     mov     [rip + matches_cnt], r15d
     mov     dword ptr [rip + sel_idx], 0
     mov     dword ptr [rip + scroll_idx], 0
     ret
 
-/* item_matches_input(rdi = item) -> eax (1 or 0) */
 item_matches_input:
     cmp     dword ptr [rip + input_len], 0
     je      .L_imi_yes
     push    rbx
     push    r12
-    mov     r12, rdi                    /* item */
-    lea     rbx, [rip + input_buf]      /* token scanner */
+    mov     r12, rdi
+    lea     rbx, [rip + input_buf]
 .L_imi_tok:
     movzx   eax, byte ptr [rbx]
     test    al, al
@@ -746,8 +1098,8 @@ item_matches_input:
     inc     rbx
     jmp     .L_imi_tok
 .L_imi_find_end:
-    mov     rsi, rbx                    /* token start */
-    xor     edx, edx                    /* token len */
+    mov     rsi, rbx
+    xor     edx, edx
 .L_imi_len:
     movzx   eax, byte ptr [rbx + rdx]
     test    al, al
@@ -775,7 +1127,6 @@ item_matches_input:
     xor     eax, eax
     ret
 
-/* contains_substr(rdi = haystack, rsi = needle, edx = needle_len) -> eax */
 contains_substr:
     movzx   r8d, byte ptr [rip + opt_icase]
 .L_cs_outer:
@@ -791,7 +1142,6 @@ contains_substr:
     movzx   r9d, byte ptr [rsi + rcx]
     test    r8d, r8d
     jz      .L_cs_cmp
-    /* lowercase both if A..Z */
     cmp     al, 'A'
     jb      .L_cs_c2
     cmp     al, 'Z'
@@ -819,143 +1169,95 @@ contains_substr:
     ret
 
 /* ============================================================================
- * draw_menu - clear window, draw prompt, input + cursor, and matches
+ * draw_menu - top search bar + 1px white separator + vertical match list below
  * ============================================================================ */
 draw_menu:
-    /* 1. Clear entire window with gc_norm */
-    mov     eax, [rip + x_gc_norm]
+    /* 1. Clear entire window with COL_NORM_BG */
+    mov     eax, [rip + x_gc_bg_norm]
     xor     esi, esi
     xor     edx, edx
     mov     ecx, MENU_W
     mov     r8d, [rip + x_win_h]
     call    x11_fill_rect
 
-    mov     r12d, 0                     /* cur_x = 0 */
-
-    /* 2. Draw prompt if opt_prompt != NULL */
-    cmp     qword ptr [rip + opt_prompt], 0
-    je      .L_draw_input
-    mov     edx, [rip + opt_prompt_len]
-    imul    edx, CHAR_W
-    add     edx, PAD_X * 2
-    push    rdx
-    mov     eax, [rip + x_gc_sel]
+    /* 2. Draw top search field background (y = 0..INPUT_H) */
+    mov     eax, [rip + x_gc_bg_input]
     xor     esi, esi
     xor     edx, edx
-    mov     ecx, [rsp]
-    mov     r8d, LINE_H
+    mov     ecx, MENU_W
+    mov     r8d, INPUT_H
     call    x11_fill_rect
 
-    mov     eax, [rip + x_gc_sel]
-    mov     esi, PAD_X
-    mov     edx, TEXT_Y_OFF
+    /* 3. Draw 1px white separator line at y = INPUT_H */
+    mov     eax, [rip + x_gc_border]
+    xor     esi, esi
+    mov     edx, INPUT_H
+    mov     ecx, MENU_W
+    mov     r8d, 1
+    call    x11_fill_rect
+
+    /* 4. Draw prompt inside search field */
+    mov     r12d, PAD_X                 /* text_x */
+    cmp     qword ptr [rip + opt_prompt], 0
+    je      .L_draw_input
+    mov     eax, [rip + x_gc_txt_input]
+    mov     esi, r12d
+    mov     edx, INPUT_Y_OFF
     mov     rcx, [rip + opt_prompt]
     mov     r8d, [rip + opt_prompt_len]
     call    x11_draw_text
-    pop     r12                         /* cur_x = prompt_w */
+    mov     eax, [rip + opt_prompt_len]
+    imul    eax, CHAR_W
+    add     r12d, eax
 
 .L_draw_input:
-    /* 3. Draw input text */
+    /* 5. Draw typed search text */
     mov     r8d, [rip + input_len]
     test    r8d, r8d
     jz      .L_draw_cursor
-    mov     eax, [rip + x_gc_norm]
-    lea     esi, [r12d + PAD_X]
-    mov     edx, TEXT_Y_OFF
+    mov     eax, [rip + x_gc_txt_input]
+    mov     esi, r12d
+    mov     edx, INPUT_Y_OFF
     lea     rcx, [rip + input_buf]
     call    x11_draw_text
 
 .L_draw_cursor:
+    /* 6. Draw white vertical cursor bar */
     mov     eax, [rip + cursor_pos]
     imul    eax, CHAR_W
-    lea     esi, [r12d + PAD_X]
-    add     esi, eax
-    mov     eax, [rip + x_gc_sel]
-    mov     edx, 3
+    lea     esi, [r12d + eax]
+    mov     eax, [rip + x_gc_border]
+    mov     edx, 5
     mov     ecx, 2
-    mov     r8d, LINE_H - 6
+    mov     r8d, INPUT_H - 10
     call    x11_fill_rect
 
-    /* Advance cur_x past input area (at least 200px or input_len + 2 chars) */
-    mov     eax, [rip + input_len]
-    add     eax, 4
-    imul    eax, CHAR_W
-    cmp     eax, 200
-    jge     .L_inp_w_ok
-    mov     eax, 200
-.L_inp_w_ok:
-    add     r12d, eax
-
-    /* 4. Draw matches (vertical if opt_lines > 0, else horizontal) */
-    cmp     dword ptr [rip + opt_lines], 0
-    jg      .L_draw_vertical
-
-    /* Horizontal mode */
-    mov     r13d, [rip + scroll_idx]    /* idx */
-    mov     r14, [rip + matches_ptr]
-    mov     r15d, [rip + matches_cnt]
-.L_horiz_loop:
-    cmp     r13d, r15d
-    jge     .L_draw_done
-    cmp     r12d, [rip + x_screen_w]
-    jge     .L_draw_done
-
-    mov     rdi, [r14 + r13*8]
-    call    strlen
-    mov     ebx, eax                    /* item_len */
-    imul    eax, CHAR_W
-    add     eax, PAD_X * 2              /* item_w */
-    push    rax
-
-    mov     eax, [rip + x_gc_norm]
-    cmp     r13d, [rip + sel_idx]
-    jne     .L_h_gc_ok
-    mov     eax, [rip + x_gc_sel]
-.L_h_gc_ok:
-    push    rax
-    mov     esi, r12d
-    xor     edx, edx
-    mov     ecx, [rsp + 8]
-    mov     r8d, LINE_H
-    call    x11_fill_rect
-
-    pop     rax                         /* gc */
-    lea     esi, [r12d + PAD_X]
-    mov     edx, TEXT_Y_OFF
-    mov     rcx, [r14 + r13*8]
-    mov     r8d, ebx
-    call    x11_draw_text
-
-    pop     rax
-    add     r12d, eax
-    inc     r13d
-    jmp     .L_horiz_loop
-
-.L_draw_vertical:
+    /* 7. Draw vertical list of matches below the separator */
     mov     r13d, [rip + scroll_idx]
     mov     r14, [rip + matches_ptr]
     mov     r15d, [rip + matches_cnt]
-    mov     r12d, 1                     /* row = 1..opt_lines */
+    xor     r12d, r12d                  /* row = 0..opt_lines-1 */
 .L_vert_loop:
     cmp     r13d, r15d
     jge     .L_draw_done
-    mov     eax, [rip + opt_lines]
-    cmp     r12d, eax
-    jg      .L_draw_done
+    cmp     r12d, [rip + opt_lines]
+    jge     .L_draw_done
 
     mov     rdi, [r14 + r13*8]
     call    strlen
     mov     ebx, eax
 
-    mov     eax, [rip + x_gc_norm]
-    cmp     r13d, [rip + sel_idx]
-    jne     .L_v_gc_ok
-    mov     eax, [rip + x_gc_sel]
-.L_v_gc_ok:
-    push    rax
+    /* row_y = INPUT_H + 1 + row * LINE_H */
     mov     edx, r12d
     imul    edx, LINE_H
+    add     edx, INPUT_H + 1
     push    rdx
+
+    cmp     r13d, [rip + sel_idx]
+    jne     .L_row_norm
+
+    /* Selected row: fill with COL_SEL_BG, draw with x_gc_txt_sel */
+    mov     eax, [rip + x_gc_bg_sel]
     xor     esi, esi
     mov     ecx, MENU_W
     mov     r8d, LINE_H
@@ -963,12 +1265,23 @@ draw_menu:
 
     pop     rdx
     add     edx, TEXT_Y_OFF
-    pop     rax
+    mov     eax, [rip + x_gc_txt_sel]
+    mov     esi, PAD_X
+    mov     rcx, [r14 + r13*8]
+    mov     r8d, ebx
+    call    x11_draw_text
+    jmp     .L_row_next
+
+.L_row_norm:
+    pop     rdx
+    add     edx, TEXT_Y_OFF
+    mov     eax, [rip + x_gc_txt_norm]
     mov     esi, PAD_X
     mov     rcx, [r14 + r13*8]
     mov     r8d, ebx
     call    x11_draw_text
 
+.L_row_next:
     inc     r12d
     inc     r13d
     jmp     .L_vert_loop
@@ -1006,7 +1319,6 @@ x11_draw_text:
     lea     rdi, [rip + x_req_buf]
     mov     byte ptr [rdi], X_IMAGE_TEXT8
     mov     [rdi + 1], r8b
-    /* req_len = (16 + len + 3) / 4 */
     lea     r9d, [r8d + 19]
     shr     r9d, 2
     mov     [rdi + 2], r9w
@@ -1033,12 +1345,11 @@ x11_draw_text:
  * handle_keypress
  * ============================================================================ */
 handle_keypress:
-    movzx   eax, byte ptr [rip + x_rep_buf + 1] /* keycode */
-    movzx   ecx, word ptr [rip + x_rep_buf + 28] /* state */
+    movzx   eax, byte ptr [rip + x_rep_buf + 1]
+    movzx   ecx, word ptr [rip + x_rep_buf + 28]
     sub     eax, [rip + x_min_keycode]
     jb      .L_hk_ret
     imul    eax, [rip + x_syms_per_kc]
-    /* Shift (1) -> column 1 if available */
     test    ecx, 1
     jz      .L_hk_noshift
     cmp     dword ptr [rip + x_syms_per_kc], 2
@@ -1046,9 +1357,8 @@ handle_keypress:
     inc     eax
 .L_hk_noshift:
     lea     rsi, [rip + keymap]
-    mov     eax, [rsi + rax*4]          /* keysym */
+    mov     eax, [rsi + rax*4]
 
-    /* Ctrl+... */
     test    ecx, 4
     jz      .L_hk_noctrl
     cmp     eax, 'c'
@@ -1093,7 +1403,6 @@ handle_keypress:
     cmp     eax, XK_End
     je      .L_hk_end
 
-    /* Printable ASCII 0x20..0x7e */
     cmp     eax, 0x20
     jb      .L_hk_ret
     cmp     eax, 0x7e
@@ -1103,7 +1412,6 @@ handle_keypress:
     cmp     edx, INPUT_CAP - 2
     jge     .L_hk_ret
     mov     ecx, [rip + cursor_pos]
-    /* Shift tail right */
     lea     rdi, [rip + input_buf]
     mov     r8d, edx
 .L_ins_shift:
@@ -1186,8 +1494,6 @@ handle_keypress:
     jge     .L_hk_ret
     mov     [rip + sel_idx], eax
     mov     ecx, [rip + opt_lines]
-    test    ecx, ecx
-    jle     .L_hk_redraw
     mov     edx, [rip + scroll_idx]
     add     edx, ecx
     cmp     eax, edx
@@ -1196,16 +1502,21 @@ handle_keypress:
     jmp     .L_hk_redraw
 
 .L_hk_return:
-    /* Print selected match (or input_buf if no matches) + '\n', exit 0 */
     cmp     dword ptr [rip + matches_cnt], 0
     je      .L_ret_input
     mov     rax, [rip + matches_ptr]
     mov     ecx, [rip + sel_idx]
     mov     rdi, [rax + rcx*8]
-    jmp     .L_ret_print
+    jmp     .L_ret_have
 .L_ret_input:
+    cmp     byte ptr [rip + script_mode], 0
+    jne     exit_fail                   /* in script mode, no match -> exit without exec */
     lea     rdi, [rip + input_buf]
-.L_ret_print:
+.L_ret_have:
+    cmp     byte ptr [rip + script_mode], 0
+    jne     exec_selected_script
+
+    /* Pipe/dmenu mode: write selected string + '\n' to stdout */
     push    rdi
     call    strlen
     mov     edx, eax
@@ -1213,7 +1524,6 @@ handle_keypress:
     mov     edi, 1
     mov     eax, SYS_WRITE
     syscall
-    /* write '\n' */
     mov     byte ptr [rip + x_req_buf], '\n'
     mov     edi, 1
     lea     rsi, [rip + x_req_buf]
@@ -1224,13 +1534,83 @@ handle_keypress:
     mov     eax, SYS_EXIT
     syscall
 
+/* exec_selected_script(rdi = script filename) */
+exec_selected_script:
+    mov     r12, rdi
+    /* Build full path: scripts_dir + "/" + filename */
+    lea     rdi, [rip + exec_path]
+    lea     rsi, [rip + scripts_dir]
+    call    strcpy_end
+    mov     byte ptr [rdi], '/'
+    inc     rdi
+    mov     rsi, r12
+    call    strcpy_end
+
+    /* Close X11 socket before fork */
+    mov     edi, [rip + x_fd]
+    mov     eax, SYS_CLOSE
+    syscall
+
+    /* fork() */
+    mov     eax, SYS_FORK
+    syscall
+    test    rax, rax
+    jnz     .L_parent_exit
+
+    /* Child: setsid(), redirect stdio to /dev/null, execve */
+    mov     eax, SYS_SETSID
+    syscall
+
+    lea     rdi, [rip + str_devnull]
+    mov     esi, O_RDWR
+    xor     edx, edx
+    mov     eax, SYS_OPEN
+    syscall
+    test    rax, rax
+    js      .L_do_exec
+    mov     r13d, eax
+    mov     edi, r13d
+    xor     esi, esi
+    mov     eax, SYS_DUP2
+    syscall
+    mov     edi, r13d
+    mov     esi, 1
+    mov     eax, SYS_DUP2
+    syscall
+    mov     edi, r13d
+    mov     esi, 2
+    mov     eax, SYS_DUP2
+    syscall
+    cmp     r13d, 2
+    jle     .L_do_exec
+    mov     edi, r13d
+    mov     eax, SYS_CLOSE
+    syscall
+
+.L_do_exec:
+    lea     rdi, [rip + exec_path]
+    lea     rsi, [rip + exec_argv]
+    mov     [rsi], rdi
+    mov     qword ptr [rsi + 8], 0
+    mov     rdx, [rip + envp]
+    mov     eax, SYS_EXECVE
+    syscall
+    mov     edi, 127
+    mov     eax, SYS_EXIT
+    syscall
+
+.L_parent_exit:
+    xor     edi, edi
+    mov     eax, SYS_EXIT
+    syscall
+
 exit_fail:
     mov     edi, 1
     mov     eax, SYS_EXIT
     syscall
 
 /* ============================================================================
- * Helpers: strlen, parse_uint, read_exact, write_exact
+ * Helpers: strlen, strcpy_end, strcmp, parse_uint, read_exact, write_exact
  * ============================================================================ */
 strlen:
     xor     eax, eax
@@ -1240,6 +1620,38 @@ strlen:
     inc     eax
     jmp     .L_sl
 .L_sl_done:
+    ret
+
+/* strcpy_end(rdi = dst, rsi = src) -> rdi points to NUL terminator */
+strcpy_end:
+.L_sc:
+    movzx   eax, byte ptr [rsi]
+    mov     [rdi], al
+    test    al, al
+    jz      .L_sc_done
+    inc     rdi
+    inc     rsi
+    jmp     .L_sc
+.L_sc_done:
+    ret
+
+/* strcmp(rdi = a, rsi = b) -> eax */
+strcmp:
+.L_cmp:
+    movzx   eax, byte ptr [rdi]
+    movzx   ecx, byte ptr [rsi]
+    cmp     al, cl
+    jne     .L_cmp_diff
+    test    al, al
+    jz      .L_cmp_eq
+    inc     rdi
+    inc     rsi
+    jmp     .L_cmp
+.L_cmp_diff:
+    sub     eax, ecx
+    ret
+.L_cmp_eq:
+    xor     eax, eax
     ret
 
 parse_uint:
