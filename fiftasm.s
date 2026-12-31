@@ -998,13 +998,15 @@ ensure_font:
 	movq	64+dc(%rip), %rax
 	movq	%rax, 48(%rbx)
 .L205:
+	movq	%r13, %rdi
+	call	*FcPatternDestroy@GOTPCREL(%rip)
 	popq	%rbx
 	popq	%rbp
 	popq	%r12
-	movq	%r13, %rdi
 	popq	%r13
 	popq	%r14
-	jmp	*FcPatternDestroy@GOTPCREL(%rip)
+	xorl	%edi, %edi
+	jmp	*malloc_trim@GOTPCREL(%rip)
 .L201:
 	popq	%rbx
 	popq	%rbp
@@ -1058,6 +1060,28 @@ xdrawglyphfontspecs:
 	salq	$4, %rbp
 	testl	$16777216, %r9d
 	je	.L224
+	cmpb	$0, fast_truecolor(%rip)
+	je	.Ltc_fg_slow
+	leaq	tc_fg_color(%rip), %rbp
+	movl	%r9d, %eax
+	andl	$0x00ffffff, %eax
+	movq	%rax, (%rbp)
+	movl	%r9d, %eax
+	shrl	$16, %eax
+	movzbl	%al, %eax
+	imull	$0x0101, %eax, %eax
+	movw	%ax, 8(%rbp)
+	movl	%r9d, %eax
+	shrl	$8, %eax
+	movzbl	%al, %eax
+	imull	$0x0101, %eax, %eax
+	movw	%ax, 10(%rbp)
+	movzbl	%r9b, %eax
+	imull	$0x0101, %eax, %eax
+	movw	%ax, 12(%rbp)
+	movw	$-1, 14(%rbp)
+	jmp	.Ltc_fg_done
+.Ltc_fg_slow:
 	cmpl	tc_fg_key(%rip), %r9d
 	je	.Ltc_fg_hit
 	movl	%r9d, %eax
@@ -1189,6 +1213,8 @@ xdrawglyphfontspecs:
 .L239:
 	testb	$64, %r15b
 	cmovne	%rbp, %rbx
+	cmpb	$0, row_clip_active(%rip)
+	jne	.L249_load_r9
 	testl	%r10d, %r10d
 	jne	.L241
 	movl	16+win(%rip), %ecx
@@ -1243,6 +1269,8 @@ xdrawglyphfontspecs:
 	addl	$2, %eax
 	cmpl	%eax, %esi
 	jge	.L285
+.L249_load_r9:
+	movl	16+win(%rip), %r9d
 .L249:
 	movq	112+xw(%rip), %rdi
 	movl	%r13d, %r8d
@@ -1250,22 +1278,48 @@ xdrawglyphfontspecs:
 	movl	%r14d, %edx
 	movq	%rbp, %rsi
 	call	*XftDrawRect@GOTPCREL(%rip)
-	movq	112+xw(%rip), %rdi
-	movzwl	16+win(%rip), %eax
-	leaq	56(%rsp), %rcx
-	movl	$1, %r8d
-	movl	%r12d, %edx
-	movl	%r14d, %esi
-	movl	$0, 56(%rsp)
-	movw	%ax, 62(%rsp)
-	movw	%r13w, 60(%rsp)
-	call	*XftDrawSetClipRectangles@GOTPCREL(%rip)
+	movl	20(%rsp), %eax
+	testl	%eax, %eax
+	jle	.L251_done
 	movl	208(%rsp), %edi
 	cmpl	$0x2500, %edi
-	jl	.Lnormal_xft
+	jl	.Lcheck_space_run
 	cmpl	$0x257f, %edi
-	jg	.Lnormal_xft
+	jg	.Lcheck_space_run
 
+	# Fast boxdraw path (no clip needed: draws strictly inside cell bounds)
+	subl	$0x2500, %edi
+	leaq	boxdraw_table(%rip), %rax
+	movzbl	(%rax,%rdi), %eax
+	testb	%al, %al
+	je	.Lneed_xft_clip
+	movl	%eax, %edx
+	andl	$0x0f, %edx
+	cmpl	$0x0c, %edx
+	jne	.Lbd_multi_loop
+
+	# Single-rect horizontal line fast path for entire run (width = %r13d)
+	movl	$1, %r9d
+	testb	$0x80, %al
+	je	.Lbd_h_th_ok
+	cmpl	$10, 20+win(%rip)
+	jl	.Lbd_h_th_ok
+	movl	$2, %r9d
+.Lbd_h_th_ok:
+	movl	16+win(%rip), %ecx
+	shrl	$1, %ecx
+	addl	%r12d, %ecx
+	movl	%r9d, %eax
+	shrl	$1, %eax
+	subl	%eax, %ecx
+	movl	%r13d, %r8d
+	movl	%r14d, %edx
+	movq	%rbx, %rsi
+	movq	112+xw(%rip), %rdi
+	call	*XftDrawRect@GOTPCREL(%rip)
+	jmp	.Lskip_xftdraw
+
+.Lbd_multi_loop:
 	# Boxdraw loop for len characters (each of width win.cw)
 	movl	$0, 28(%rsp)         # k = 0
 .Lbd_loop:
@@ -1282,9 +1336,66 @@ xdrawglyphfontspecs:
 	movq	%rbx, %r9            # arg6: fg
 	call	drawbox
 	testl	%eax, %eax
-	je	.Lnormal_xft         # not handled, fallback to normal Xft
+	je	.Lneed_xft_clip      # not handled, fallback to normal Xft
 	incl	28(%rsp)
 	jmp	.Lbd_loop
+
+.Lcheck_space_run:
+	# Skip clip + XftDrawGlyphFontSpec if entire run is spaces and no underline/struck
+	cmpl	$32, %edi
+	jne	.Lneed_xft_clip
+	testl	$136, %r15d
+	jne	.Lneed_xft_clip
+	movq	8(%rsp), %rsi
+	movl	20(%rsp), %ecx
+	movq	(%rsi), %rdx         # specs[0].font
+	movl	8(%rsi), %eax        # specs[0].glyph
+	addq	$16, %rsi
+	subl	$1, %ecx
+	jle	.L251_done
+.Lspace_scan:
+	cmpl	8(%rsi), %eax
+	jne	.Lneed_xft_clip
+	cmpq	(%rsi), %rdx
+	jne	.Lneed_xft_clip
+	addq	$16, %rsi
+	subl	$1, %ecx
+	jne	.Lspace_scan
+	jmp	.L251_done
+
+.Lneed_xft_clip:
+	movzbl	row_clip_active(%rip), %eax
+	cmpb	$2, %al
+	je	.Lnormal_xft         # per-row clip already active
+	cmpb	$1, %al
+	je	.Lset_row_clip
+	# Outside xdrawline (e.g. xdrawcursor): per-run clip
+	movq	112+xw(%rip), %rdi
+	movzwl	16+win(%rip), %eax
+	leaq	56(%rsp), %rcx
+	movl	$1, %r8d
+	movl	%r12d, %edx
+	movl	%r14d, %esi
+	movl	$0, 56(%rsp)
+	movw	%ax, 62(%rsp)
+	movw	%r13w, 60(%rsp)
+	call	*XftDrawSetClipRectangles@GOTPCREL(%rip)
+	jmp	.Lnormal_xft
+
+.Lset_row_clip:
+	# Lazy per-row clip: [2, winy, win.tw, win.ch] once per row
+	movb	$2, row_clip_active(%rip)
+	movq	112+xw(%rip), %rdi
+	movzwl	win(%rip), %eax
+	movzwl	16+win(%rip), %edx
+	leaq	56(%rsp), %rcx
+	movl	$1, %r8d
+	movl	$0, 56(%rsp)
+	movw	%ax, 60(%rsp)
+	movw	%dx, 62(%rsp)
+	movl	%r12d, %edx
+	movl	$2, %esi
+	call	*XftDrawSetClipRectangles@GOTPCREL(%rip)
 
 .Lnormal_xft:
 	movl	20(%rsp), %ecx
@@ -1299,9 +1410,12 @@ xdrawglyphfontspecs:
 	andl	$128, %r15d
 	jne	.L287
 .L251:
+	cmpb	$0, row_clip_active(%rip)
+	jne	.L251_done
 	movq	112+xw(%rip), %rdi
 	xorl	%esi, %esi
 	call	*XftDrawSetClip@GOTPCREL(%rip)
+.L251_done:
 	movq	136(%rsp), %rax
 	subq	%fs:40, %rax
 	jne	.L288
@@ -1327,6 +1441,29 @@ xdrawglyphfontspecs:
 	testl	$16777216, %ebx
 	je	.L228
 .L280:
+	cmpb	$0, fast_truecolor(%rip)
+	je	.Ltc_bg_slow
+	movl	%ebx, %edx
+	leaq	tc_bg_color(%rip), %rbx
+	movl	%edx, %eax
+	andl	$0x00ffffff, %eax
+	movq	%rax, (%rbx)
+	movl	%edx, %eax
+	shrl	$16, %eax
+	movzbl	%al, %eax
+	imull	$0x0101, %eax, %eax
+	movw	%ax, 8(%rbx)
+	movl	%edx, %eax
+	shrl	$8, %eax
+	movzbl	%al, %eax
+	imull	$0x0101, %eax, %eax
+	movw	%ax, 10(%rbx)
+	movzbl	%dl, %eax
+	imull	$0x0101, %eax, %eax
+	movw	%ax, 12(%rbx)
+	movw	$-1, 14(%rbx)
+	jmp	.L229
+.Ltc_bg_slow:
 	cmpl	tc_bg_key(%rip), %ebx
 	je	.Ltc_bg_hit
 	movl	%ebx, 112(%rsp)
@@ -1421,6 +1558,30 @@ xdrawglyphfontspecs:
 	cmpw	$2, %r11w
 	jne	.L233
 .L284:
+	cmpb	$0, fast_truecolor(%rip)
+	je	.L284_slow
+	movzwl	8(%rbp), %edx
+	shrw	%dx
+	movzwl	10(%rbp), %ecx
+	shrw	%cx
+	movzwl	12(%rbp), %esi
+	shrw	%si
+	movzwl	14(%rbp), %eax
+	leaq	64(%rsp), %rbp
+	movw	%dx, 8(%rbp)
+	movw	%cx, 10(%rbp)
+	movw	%si, 12(%rbp)
+	movw	%ax, 14(%rbp)
+	movl	%edx, %eax
+	andl	$0xff00, %eax
+	shll	$8, %eax
+	andl	$0xff00, %ecx
+	orl	%ecx, %eax
+	shrl	$8, %esi
+	orl	%esi, %eax
+	movq	%rax, (%rbp)
+	jmp	.L233
+.L284_slow:
 	movzwl	14(%rbp), %eax
 	movzwl	12(%rbp), %esi
 	shrw	%si
@@ -5342,7 +5503,21 @@ cresize:
 	movq	xw(%rip), %rdi
 	pshufd	$225, %xmm0, %xmm0
 	movq	%xmm0, win(%rip)
-	movq	16+xw(%rip), %rax
+	testq	%rsi, %rsi
+	je	.Lcresize_new_pixmap
+	cmpq	16+xw(%rip), %rsi
+	je	.Lcresize_new_pixmap
+	call	*XFreePixmap@GOTPCREL(%rip)
+.Lcresize_new_pixmap:
+	movq	xw(%rip), %rdi
+	movslq	240+xw(%rip), %rax
+	shlq	$7, %rax
+	addq	232(%rdi), %rax
+	movl	56(%rax), %r8d
+	movq	16+xw(%rip), %rsi
+	movl	8+win(%rip), %edx
+	movl	12+win(%rip), %ecx
+	call	*XCreatePixmap@GOTPCREL(%rip)
 	movq	%rax, 24+xw(%rip)
 	movq	112+xw(%rip), %rdi
 	movq	%rax, %rsi
@@ -5352,6 +5527,7 @@ cresize:
 	xorl	%esi, %esi
 	xorl	%edi, %edi
 	call	xclear
+	movb	$1, force_full_blit(%rip)
 	movq	32+xw(%rip), %rdi
 	movslq	%ebx, %rsi
 	salq	$4, %rsi
@@ -6427,6 +6603,52 @@ xstartdraw:
 	.globl	xdrawline
 	.type	xdrawline, @function
 xdrawline:
+	# Blank-row fast path: no selection, non-reverse, all spaces with uniform palette bg & mode==0
+	cmpl	%ecx, %esi
+	jge	.Lblank_skip_ret
+	cmpl	$-1, 28+sel(%rip)
+	jne	.Lxdrawline_full
+	testb	$32, 24+win(%rip)
+	jne	.Lxdrawline_full
+	movslq	%esi, %rax
+	imulq	$14, %rax, %r9
+	addq	%rdi, %r9
+	movl	10(%r9), %r10d          # bg0
+	cmpl	$260, %r10d
+	jae	.Lxdrawline_full
+	movl	%ecx, %r8d
+	subl	%esi, %r8d              # count = x2 - x1
+	movq	%r9, %r11
+.Lblank_check_loop:
+	cmpl	$32, (%r11)
+	jne	.Lxdrawline_full
+	cmpw	$0, 4(%r11)
+	jne	.Lxdrawline_full
+	cmpl	%r10d, 10(%r11)
+	jne	.Lxdrawline_full
+	addq	$14, %r11
+	subl	$1, %r8d
+	jne	.Lblank_check_loop
+	# Entire slice is blank spaces with uniform palette bg -> single XftDrawRect!
+	movl	%ecx, %r8d
+	subl	%esi, %r8d
+	imull	20+win(%rip), %r8d      # width = (x2 - x1) * cw
+	imull	20+win(%rip), %esi
+	addl	$2, %esi                # winx = 2 + x1 * cw
+	imull	16+win(%rip), %edx
+	addl	$2, %edx                # winy = 2 + y * ch
+	movl	%edx, %ecx              # arg4: y = winy
+	movl	%esi, %edx              # arg3: x = winx
+	movl	16+win(%rip), %r9d      # arg6: height = ch
+	movslq	%r10d, %rax
+	salq	$4, %rax
+	addq	dc(%rip), %rax
+	movq	%rax, %rsi              # arg2: XftColor* bg
+	movq	112+xw(%rip), %rdi      # arg1: xw.draw
+	jmp	*XftDrawRect@GOTPCREL(%rip)
+.Lblank_skip_ret:
+	ret
+.Lxdrawline_full:
 	pushq	%r15
 	movl	%edx, %r8d
 	pushq	%r14
@@ -6460,6 +6682,7 @@ xdrawline:
 	testl	%eax, %eax
 	movl	%eax, %r14d
 	jle	.L1069
+	movb	$1, row_clip_active(%rip)
 	movl	40(%rsp), %r10d
 	movl	44(%rsp), %r8d
 	movl	%r9d, 40(%rsp)
@@ -6509,11 +6732,15 @@ xdrawline:
 	cmpw	$1024, %r11w
 	je	.L1073
 	movl	(%r12), %eax
+	movl	%eax, 20(%rsp)
+	xorl	%eax, %eax
+	cmpl	$-1, 28+sel(%rip)
+	je	.L1077_nosel
 	movl	24(%rsp), %esi
 	movl	%r13d, %edi
-	movl	%eax, 20(%rsp)
 	call	selected
 	movzbl	%al, %eax
+.L1077_nosel:
 	movl	6(%r12), %ebx
 	movl	10(%r12), %ebp
 	sall	$5, %eax
@@ -6527,6 +6754,8 @@ xdrawline:
 	cmpl	%r10d, %ebp
 	jne	.L1075
 	movl	20(%rsp), %edi
+	cmpl	48(%rsp), %edi
+	je	.Lnot_bd_base
 	cmpl	$0x2500, %edi
 	jb	.Lnot_bd_curr
 	cmpl	$0x257f, %edi
@@ -6545,6 +6774,13 @@ xdrawline:
 	movl	28(%rsp), %r11d
 	jne	.L1099
 .L1069:
+	cmpb	$2, row_clip_active(%rip)
+	movb	$0, row_clip_active(%rip)
+	jne	.Lxdrawline_ret
+	movq	112+xw(%rip), %rdi
+	xorl	%esi, %esi
+	call	*XftDrawSetClip@GOTPCREL(%rip)
+.Lxdrawline_ret:
 	leaq	72(%rsp), %rsp
 	popq	%rbx
 	popq	%rbp
@@ -6566,34 +6802,37 @@ xdrawline:
 	movl	%r15d, %esi
 	movl	%r11d, %edx
 	call	xdrawglyphfontspecs
-	leaq	72(%rsp), %rsp
-	popq	%rbx
-	popq	%rbp
-	popq	%r12
-	popq	%r13
-	popq	%r14
-	popq	%r15
-	ret
+	jmp	.L1069
 	.size	xdrawline, .-xdrawline
 	.section	.text.xfinishdraw,"ax",@progbits
 	.p2align 4
 	.globl	xfinishdraw
 	.type	xfinishdraw, @function
 xfinishdraw:
-	testb	$32, 24+win(%rip)
-	movq	dc(%rip), %rdx
-	je	.L1101
-	movl	defaultfg(%rip), %eax
-	salq	$4, %rax
-.L1102:
-	movq	(%rdx,%rax), %rdx
-	movq	240+dc(%rip), %rsi
+	xorl	%edi, %edi
+	movl	12+win(%rip), %esi
+xfinishdraw_region:
+	# Input: %edi = y_px, %esi = h_px
+	testl	%esi, %esi
+	jle	.Lxfd_ret
+	subq	$40, %rsp
+	movl	%edi, %r9d
 	movq	xw(%rip), %rdi
-	jmp	*XSetForeground@GOTPCREL(%rip)
-.L1101:
-	movl	defaultbg(%rip), %eax
-	salq	$4, %rax
-	jmp	.L1102
+	movl	%esi, %eax
+	movq	24+xw(%rip), %rsi
+	movq	16+xw(%rip), %rdx
+	movq	240+dc(%rip), %rcx
+	xorl	%r8d, %r8d
+	movl	8+win(%rip), %r10d
+	movq	%r10, (%rsp)
+	movq	%rax, 8(%rsp)
+	movq	$0, 16(%rsp)
+	movl	%r9d, %eax
+	movq	%rax, 24(%rsp)
+	call	*XCopyArea@GOTPCREL(%rip)
+	addq	$40, %rsp
+.Lxfd_ret:
+	ret
 	.size	xfinishdraw, .-xfinishdraw
 	.section	.rodata.xximspot.str1.1,"aMS",@progbits,1
 .LC72:
@@ -6618,7 +6857,9 @@ draw:
 	pushq	%r12
 	pushq	%rbp
 	pushq	%rbx
-	leaq	-56(%rsp), %rsp
+	leaq	-72(%rsp), %rsp
+	movl	$0x7fffffff, 48(%rsp)   # min_y
+	movl	$-1, 52(%rsp)           # max_y
 	movl	60+term(%rip), %r13d
 	movl	4+term(%rip), %ebp
 	testl	%r13d, %r13d
@@ -6690,6 +6931,14 @@ draw:
 	testl	%ecx, %ecx
 	je	.Ldirty_next
 	movl	$0, (%rax,%rbx,4)
+	cmpl	48(%rsp), %ebx
+	jge	.Ldirty_chk_max
+	movl	%ebx, 48(%rsp)
+.Ldirty_chk_max:
+	cmpl	52(%rsp), %ebx
+	jle	.Ldirty_do_draw
+	movl	%ebx, 52(%rsp)
+.Ldirty_do_draw:
 	movq	(%rdx,%rbx,8), %rdi
 	movl	%ebx, %edx
 	movl	%ebp, %ecx
@@ -6709,6 +6958,42 @@ draw:
 	movq	(%rdx,%rax,8), %rsi
 	movq	%rax, %rdi
 .L1115:
+	# Skip cursor + XCopyArea + XFlush completely if nothing changed!
+	cmpl	$0, 52(%rsp)
+	jge	.Ldraw_has_work
+	cmpl	60+term(%rip), %r12d
+	jne	.Ldraw_has_work
+	cmpl	%ecx, %edi
+	jne	.Ldraw_has_work
+	cmpb	$0, cursor_dirty(%rip)
+	jne	.Ldraw_has_work
+	cmpb	$0, force_full_blit(%rip)
+	jne	.Ldraw_has_work
+	xorl	%eax, %eax
+	leaq	72(%rsp), %rsp
+	popq	%rbx
+	popq	%rbp
+	popq	%r12
+	popq	%r13
+	popq	%r14
+	popq	%r15
+	ret
+.Ldraw_has_work:
+	movb	$0, cursor_dirty(%rip)
+	# Include old cursor row (%ecx) and new cursor row (%edi) in [min_y, max_y]
+	cmpl	48(%rsp), %ecx
+	jge	1f
+	movl	%ecx, 48(%rsp)
+1:	cmpl	52(%rsp), %ecx
+	jle	2f
+	movl	%ecx, 52(%rsp)
+2:	cmpl	48(%rsp), %edi
+	jge	3f
+	movl	%edi, 48(%rsp)
+3:	cmpl	52(%rsp), %edi
+	jle	4f
+	movl	%edi, 52(%rsp)
+4:
 	movslq	60+term(%rip), %r8
 	leaq	0(,%r8,8), %rax
 	subq	%r8, %rax
@@ -6728,25 +7013,44 @@ draw:
 	movl	52+term(%rip), %eax
 	movl	%r12d, 60+term(%rip)
 	movl	%eax, 64+term(%rip)
-	call	xfinishdraw
+	cmpb	$0, g_kitty_active(%rip)
+	je	.Ldraw_no_kitty
 	call	kitty_draw
-	movl	60+term(%rip), %edi
-	movl	64+term(%rip), %esi
-	cmpl	%r13d, %edi
-	jne	.L1118
-	cmpl	%esi, 44(%rsp)
-	je	.L1106
-.L1118:
-	leaq	56(%rsp), %rsp
-	popq	%rbx
-	popq	%rbp
-	popq	%r12
-	popq	%r13
-	popq	%r14
-	popq	%r15
-	jmp	xximspot
-.L1106:
-	leaq	56(%rsp), %rsp
+	movb	$1, force_full_blit(%rip)
+.Ldraw_no_kitty:
+	cmpb	$0, force_full_blit(%rip)
+	je	.Ldraw_partial_blit
+	movb	$0, force_full_blit(%rip)
+	xorl	%edi, %edi
+	movl	12+win(%rip), %esi
+	call	xfinishdraw_region
+	jmp	.Ldraw_blitted
+.Ldraw_partial_blit:
+	movl	48(%rsp), %eax          # min_y
+	movl	52(%rsp), %edx          # max_y
+	xorl	%edi, %edi              # y_px = 0 if min_y <= 0
+	testl	%eax, %eax
+	jle	.Ldpb_y_ok
+	movl	%eax, %edi
+	imull	16+win(%rip), %edi
+	addl	$2, %edi
+.Ldpb_y_ok:
+	movl	term(%rip), %ecx
+	subl	$1, %ecx
+	cmpl	%ecx, %edx
+	jl	.Ldpb_end_calc
+	movl	12+win(%rip), %esi      # end_px = win.h
+	jmp	.Ldpb_do_blit
+.Ldpb_end_calc:
+	leal	1(%rdx), %esi
+	imull	16+win(%rip), %esi
+	addl	$2, %esi
+.Ldpb_do_blit:
+	subl	%edi, %esi              # h_px = end_px - y_px
+	call	xfinishdraw_region
+.Ldraw_blitted:
+	movl	$1, %eax
+	leaq	72(%rsp), %rsp
 	popq	%rbx
 	popq	%rbp
 	popq	%r12
@@ -6769,13 +7073,25 @@ draw:
 	movl	%r13d, %esi
 	jmp	.L1109
 .L1130:
+	xorl	%eax, %eax
 	ret
 	.size	draw, .-draw
+	.section	.text.mark_all_dirty,"ax",@progbits
+	.p2align 4
+	.type	mark_all_dirty, @function
+mark_all_dirty:
+	movb	$1, force_full_blit(%rip)
+	xorl	%edi, %edi
+	movl	term(%rip), %esi
+	subl	$1, %esi
+	jmp	tsetdirt
+	.size	mark_all_dirty, .-mark_all_dirty
 	.section	.text.redraw,"ax",@progbits
 	.p2align 4
 	.globl	redraw
 	.type	redraw, @function
 redraw:
+	movb	$1, force_full_blit(%rip)
 	movl	term(%rip), %eax
 	xorl	%edx, %edx
 	testl	%eax, %eax
@@ -6813,38 +7129,24 @@ redraw:
 	.p2align 4
 	.type	expose, @function
 expose:
-	movl	term(%rip), %eax
-	xorl	%edx, %edx
-	testl	%eax, %eax
-	leal	-1(%rax), %ecx
-	jle	.L1147
-	movl	%ecx, %edx
-	xorl	%ecx, %ecx
-.L1147:
-	movslq	%ecx, %rdi
-	subl	%ecx, %edx
-	movq	24+term(%rip), %rsi
-	addq	%rdi, %rdx
-	leaq	4(%rsi,%rdx,4), %rdx
-	leaq	(%rsi,%rdi,4), %rax
-	movq	%rdx, %rcx
-	subq	%rax, %rcx
-	andl	$4, %ecx
-	je	.L1148
-	movl	$1, (%rax)
-	addq	$4, %rax
-	cmpq	%rdx, %rax
-	je	.L1156
-	.p2align 5
-	.p2align 4
-.L1148:
-	movl	$1, (%rax)
-	movl	$1, 4(%rax)
-	addq	$8, %rax
-	cmpq	%rdx, %rax
-	jne	.L1148
-.L1156:
-	jmp	draw
+	cmpl	$0, 56(%rdi)
+	jne	.Lexpose_ret
+	testb	$4, 26+win(%rip)
+	jne	.Lexpose_sync_blit
+	movb	$1, force_full_blit(%rip)
+	subq	$8, %rsp
+	call	draw
+	movq	xw(%rip), %rdi
+	addq	$8, %rsp
+	jmp	*XFlush@GOTPCREL(%rip)
+.Lexpose_sync_blit:
+	subq	$8, %rsp
+	call	xfinishdraw
+	movq	xw(%rip), %rdi
+	addq	$8, %rsp
+	jmp	*XFlush@GOTPCREL(%rip)
+.Lexpose_ret:
+	ret
 	.size	expose, .-expose
 	.section	.text.zoomabs,"ax",@progbits
 	.p2align 4
@@ -6919,6 +7221,8 @@ zoomabs:
 	jne	.L1161
 .L1170:
 	call	draw
+	xorl	%edi, %edi
+	call	*malloc_trim@GOTPCREL(%rip)
 	leaq	8(%rsp), %rsp
 	popq	%rbx
 	popq	%rbp
@@ -7001,11 +7305,29 @@ xsetmode:
 	testl	%edi, %edi
 	cmovne	%edx, %esi
 	xorl	%esi, %eax
-	testb	$32, %al
 	movl	%esi, 24+win(%rip)
+	testl	$128, %eax
+	je	.Lxsm_chk_sync
+	movb	$1, cursor_dirty(%rip)
+.Lxsm_chk_sync:
+	testl	$262144, %eax
+	je	.Lxsm_chk_rev
+	testl	$262144, %esi
+	jne	.Lxsm_chk_rev
+	movb	$1, sync_just_ended(%rip)
+.Lxsm_chk_rev:
+	testb	$32, %al
 	jne	.L1200
 	ret
 .L1200:
+	subq	$8, %rsp
+	movl	12+win(%rip), %ecx
+	movl	8+win(%rip), %edx
+	xorl	%esi, %esi
+	xorl	%edi, %edi
+	call	xclear
+	addq	$8, %rsp
+	movb	$1, force_full_blit(%rip)
 	movl	term(%rip), %eax
 	xorl	%edx, %edx
 	testl	%eax, %eax
@@ -7533,6 +7855,7 @@ xsetcursor:
 	movl	$1, %eax
 	ja	.L1306
 	movl	%edi, 28+win(%rip)
+	movb	$1, cursor_dirty(%rip)
 	xorl	%eax, %eax
 .L1306:
 	ret
@@ -9217,6 +9540,7 @@ tputc:
 	cmpl	$7, %eax
 	ja	.L1411
 	movl	%eax, 28+win(%rip)
+	movb	$1, cursor_dirty(%rip)
 	jmp	.L1312
 .L1478:
 	orw	$16, 36+term(%rip)
@@ -10412,6 +10736,8 @@ run:
 	movl	%r14d, %esi
 	movl	%r13d, %edi
 	call	cresize
+	xorl	%edi, %edi
+	call	*malloc_trim@GOTPCREL(%rip)
 	# Initialize pollfd array fds[2] at 112(%rsp)
 	movl	%r15d, 112(%rsp)          # fds[0].fd = cmdfd
 	movw	$1, 116(%rsp)             # fds[0].events = POLLIN (0x0001)
@@ -10423,6 +10749,7 @@ run:
 	movq	$0, 48(%rsp)              # lastblink.tv_sec = 0
 	movq	$0, 56(%rsp)              # lastblink.tv_nsec = 0
 	movl	$0, 44(%rsp)              # drawing = 0
+	movb	$0, 17(%rsp)              # sync_timer_active = 0
 	movq	.LC44(%rip), %rax         # timeout = -1.0
 	movq	%rax, 24(%rsp)
 .L1737:
@@ -10435,21 +10762,31 @@ run:
 
 	movsd	24(%rsp), %xmm0
 	xorpd	%xmm1, %xmm1
-	movl	$-1, %edx
+	xorl	%edx, %edx                # NULL = infinite wait
 	comisd	%xmm1, %xmm0
 	jb	.L1738
-	cvttsd2si %xmm0, %edx
+	mulsd	.LC91(%rip), %xmm0        # ms -> ns
+	cvttsd2siq %xmm0, %rax
+	xorl	%edx, %edx
+	movq	$1000000000, %rcx
+	divq	%rcx
+	movq	%rax, (%rsp)              # ts.tv_sec
+	movq	%rdx, 8(%rsp)             # ts.tv_nsec
+	movq	%rsp, %rdx                # arg3: &ts
 .L1738:
 	leaq	112(%rsp), %rdi           # arg1: struct pollfd fds[2]
 	movl	$2, %esi                  # arg2: nfds = 2
-	# arg3: timeout in %edx
-	call	*poll@GOTPCREL(%rip)
-	testl	%eax, %eax
+	# arg3: const struct timespec *tmo_p in %rdx
+	xorl	%r10d, %r10d              # arg4: sigmask = NULL
+	movl	$8, %r8d                  # arg5: sigsetsize = 8
+	movl	$271, %eax                # SYS_ppoll
+	syscall
+	testq	%rax, %rax
 	jns	.L1740
-	call	*__errno_location@GOTPCREL(%rip)
-	movl	(%rax), %edi
-	cmpl	$4, %edi                  # EINTR?
+	cmpq	$-4, %rax                 # -EINTR?
 	je	.L1737
+	negl	%eax
+	movl	%eax, %edi
 	call	*strerror@GOTPCREL(%rip)
 	movq	%rax, %rsi
 	leaq	.LC85(%rip), %rdi
@@ -10461,7 +10798,9 @@ run:
 	jmp	.L1736
 .L1753:
 	movq	$0x000000000, 24(%rsp)
-	xorl	%edx, %edx
+	movq	$0, (%rsp)
+	movq	$0, 8(%rsp)
+	movq	%rsp, %rdx
 	jmp	.L1738
 .L1740:
 	leaq	96(%rsp), %rsi
@@ -10557,6 +10896,12 @@ run:
 	testl	%r12d, %r12d
 	je	.L1746
 .L1758:
+	cmpb	$0, sync_just_ended(%rip)
+	je	.L1758_normal
+	movb	$0, sync_just_ended(%rip)
+	testb	$4, 26+win(%rip)
+	je	.L1746
+.L1758_normal:
 	cmpl	$0, 44(%rsp)
 	movq	96(%rsp), %rax
 	movq	104(%rsp), %rdx
@@ -10588,29 +10933,30 @@ run:
 	comisd	%xmm0, %xmm4
 	ja	.L1737
 .L1746:
-	# Synchronized Output (Mode 2026, bit 18 = 0x40000): hold redraw up to 100ms until CSI ? 2026 l
+	# Synchronized Output (Mode 2026, bit 18 = 0x40000): hold redraw up to 200ms until CSI ? 2026 l
 	testb	$4, 26+win(%rip)
 	je	.Lsync_ready
 	movq	96(%rsp), %rax
 	movq	104(%rsp), %rdx
-	cmpl	$0, 44(%rsp)
+	cmpb	$0, 17(%rsp)
 	jne	.Lsync_check_elapsed
-	movq	%rax, 64(%rsp)
-	movq	%rdx, 72(%rsp)
+	movq	%rax, 80(%rsp)
+	movq	%rdx, 88(%rsp)
+	movb	$1, 17(%rsp)
 	movl	$1, 44(%rsp)
-	movl	$100, %eax
+	movl	$200, %eax
 	cvtsi2sdl	%eax, %xmm0
 	movsd	%xmm0, 24(%rsp)
 	jmp	.L1737
 .Lsync_check_elapsed:
-	subq	64(%rsp), %rax
+	subq	80(%rsp), %rax
 	imulq	$1000, %rax, %rax
 	cvtsi2sdq	%rax, %xmm2
-	subq	72(%rsp), %rdx
+	subq	88(%rsp), %rdx
 	cvtsi2sdq	%rdx, %xmm0
 	divsd	.LC91(%rip), %xmm0
 	addsd	%xmm0, %xmm2
-	movl	$100, %eax
+	movl	$200, %eax
 	cvtsi2sdl	%eax, %xmm0
 	subsd	%xmm2, %xmm0
 	xorpd	%xmm1, %xmm1
@@ -10620,6 +10966,7 @@ run:
 	jmp	.L1737
 .Lsync_expired:
 	andb	$-5, 26+win(%rip)
+	movb	$0, 17(%rsp)
 .Lsync_ready:
 	movl	$16, %edi
 	call	tattrset
@@ -10648,15 +10995,31 @@ run:
 	movsd	%xmm5, 24(%rsp)
 	jnb	.L1778
 .L1748:
+	movb	$0, 17(%rsp)
+	movb	$0, sync_just_ended(%rip)
 	call	draw
+	testl	%eax, %eax
+	je	.L1748_noflush
 	movq	0(%rbp), %rdi
 	call	*XFlush@GOTPCREL(%rip)
+.L1748_noflush:
 	xorl	%eax, %eax
 	movl	%eax, 44(%rsp)
 	jmp	.L1737
 .L1776:
+	movzbl	26+win(%rip), %eax
+	andl	$4, %eax
+	movb	%al, 16(%rsp)
 	call	ttyread
-	.p2align 4,,2
+	cmpb	$0, 16(%rsp)
+	jne	.L1742
+	testb	$4, 26+win(%rip)
+	je	.L1742
+	movq	96(%rsp), %rax
+	movq	104(%rsp), %rdx
+	movq	%rax, 80(%rsp)
+	movq	%rdx, 88(%rsp)
+	movb	$1, 17(%rsp)
 	jmp	.L1742
 .L1778:
 	movsd	.LC93(%rip), %xmm0
@@ -11810,6 +12173,7 @@ focus:
 	cmpl	$1, 40(%rdi)
 	je	.L2039
 	leaq	-8(%rsp), %rsp
+	movb	$1, cursor_dirty(%rip)
 	cmpl	$9, (%rdi)
 	je	.L2023
 .L2025:
@@ -12822,7 +13186,30 @@ main:
 	movq	xw(%rip), %rdi
 	call	*XFlush@GOTPCREL(%rip)
 
-	movq	16+xw(%rip), %rax
+	movq	xw(%rip), %rdi
+	movslq	240+xw(%rip), %rax
+	shlq	$7, %rax
+	addq	232(%rdi), %rax
+	movl	56(%rax), %r8d
+	# Detect standard 24-bit XRGB8888 TrueColor visual for zero-call inline TrueColor
+	movb	$0, fast_truecolor(%rip)
+	cmpl	$24, %r8d
+	jne	.Lno_fast_tc
+	movq	120+xw(%rip), %rax
+	cmpl	$4, 16(%rax)
+	jne	.Lno_fast_tc
+	cmpq	$0xff0000, 24(%rax)
+	jne	.Lno_fast_tc
+	cmpq	$0x00ff00, 32(%rax)
+	jne	.Lno_fast_tc
+	cmpq	$0x0000ff, 40(%rax)
+	jne	.Lno_fast_tc
+	movb	$1, fast_truecolor(%rip)
+.Lno_fast_tc:
+	movq	16+xw(%rip), %rsi
+	movl	8+win(%rip), %edx
+	movl	12+win(%rip), %ecx
+	call	*XCreatePixmap@GOTPCREL(%rip)
 	movq	%rax, 24+xw(%rip)
 	movl	defaultbg(%rip), %eax
 	movq	240+dc(%rip), %rsi
@@ -12863,49 +13250,48 @@ main:
 	# Decoupled XIM: bypass XOpenIM and XCreateIC to save ~400kB heap
 	jmp	.L2275
 .L2275:
+	# Pure Wire X_CreateGlyphCursor + CWCursor via XLoadFont("cursor") + XUnloadFont
+	# Completely avoids XCreateFontCursor/XCreateGlyphCursor -> dlopen(libXcursor.so.1) + libXfixes.so.3!
+	.section	.rodata.str1.1,"aMS",@progbits,1
+.LC_CURSOR_FONT:
+	.string	"cursor"
+	.previous
 	movq	xw(%rip), %rdi
-	movl	$152, %esi
-	call	*XCreateFontCursor@GOTPCREL(%rip)
-	movq	%rax, %rbx
+	leaq	.LC_CURSOR_FONT(%rip), %rsi
+	call	*XLoadFont@GOTPCREL(%rip)
+	movl	%eax, %r12d             # fid
 	movq	xw(%rip), %rdi
-	call	*XFlush@GOTPCREL(%rip)
-	# Pure Wire XDefineCursor (X_ChangeWindowAttributes Opcode 2, CWCursor = 0x4000)
-	subq	$24, %rsp
-	movl	$0x00040002, (%rsp)     # opcode = 2, len = 4 (16 bytes)
+	xorl	%esi, %esi
+	call	*XSync@GOTPCREL(%rip)
+	movq	xw(%rip), %rdi
+	call	*72(%rdi)               # cid = XAllocID(dpy)
+	movl	%eax, %ebx
+	# 1. Pure Wire X_CreateGlyphCursor (opcode 94, len 8 = 32 bytes)
+	subq	$40, %rsp
+	movl	$0x0008005e, (%rsp)
+	movl	%ebx, 4(%rsp)           # cid
+	movl	%r12d, 8(%rsp)          # source_font = fid
+	movl	%r12d, 12(%rsp)         # mask_font = fid
+	movl	$0x00990098, 16(%rsp)   # source_char = 152 (XC_xterm), mask_char = 153
+	movl	$0xffffffff, 20(%rsp)   # fg.red = 0xffff, fg.green = 0xffff
+	movl	$0x0000ffff, 24(%rsp)   # fg.blue = 0xffff, bg.red = 0
+	movl	$0x00000000, 28(%rsp)   # bg.green = 0, bg.blue = 0
+	movq	%rsp, %rdi
+	movl	$32, %esi
+	call	wire_send_buf
+	# 2. Pure Wire X_ChangeWindowAttributes (opcode 2, len 4 = 16 bytes, CWCursor = 0x4000)
+	movl	$0x00040002, (%rsp)
 	movl	16+xw(%rip), %eax
 	movl	%eax, 4(%rsp)           # window
 	movl	$16384, 8(%rsp)         # CWCursor (0x4000)
-	movl	%ebx, 12(%rsp)          # cursor XID
+	movl	%ebx, 12(%rsp)          # cid
 	movq	%rsp, %rdi
 	movl	$16, %esi
 	call	wire_send_buf
-	addq	$24, %rsp
-	leaq	64(%rsp), %rbp
-	movl	$-1, 72(%rsp)
-	movw	$-1, 76(%rsp)
-	leaq	80(%rsp), %r12
-	movl	$0, 88(%rsp)
-	movw	$0, 92(%rsp)
-	# Pure Wire X_RecolorCursor (Opcode 96, 20 bytes)
-	subq	$24, %rsp
-	movl	$0x00050060, (%rsp)     # opcode = 96 (X_RecolorCursor), len = 5 (20 bytes)
-	movl	%ebx, 4(%rsp)           # cursor XID
-	movzwl	8(%rbp), %eax           # fg.red
-	movw	%ax, 8(%rsp)
-	movzwl	10(%rbp), %eax          # fg.green
-	movw	%ax, 10(%rsp)
-	movzwl	12(%rbp), %eax          # fg.blue
-	movw	%ax, 12(%rsp)
-	movzwl	8(%r12), %eax           # bg.red
-	movw	%ax, 14(%rsp)
-	movzwl	10(%r12), %eax          # bg.green
-	movw	%ax, 16(%rsp)
-	movzwl	12(%r12), %eax          # bg.blue
-	movw	%ax, 18(%rsp)
-	movq	%rsp, %rdi
-	movl	$20, %esi
-	call	wire_send_buf
-	addq	$24, %rsp
+	addq	$40, %rsp
+	movq	xw(%rip), %rdi
+	movl	%r12d, %esi
+	call	*XUnloadFont@GOTPCREL(%rip)
 	movq	xw(%rip), %rdi
 	xorl	%edx, %edx
 	leaq	.LC131(%rip), %rsi
@@ -13606,6 +13992,18 @@ tc_fg_key:
 	.long	0
 tc_bg_key:
 	.long	0
+fast_truecolor:
+	.byte	0
+row_clip_active:
+	.byte	0
+force_full_blit:
+	.byte	0
+cursor_dirty:
+	.byte	0
+sync_just_ended:
+	.byte	0
+g_kitty_active:
+	.byte	0
 	.align 16
 ascii_glyph_cache:
 	.zero	1536
@@ -16567,6 +16965,8 @@ send_kitty_reply:
 	.globl	kitty_clear
 	.type	kitty_clear, @function
 kitty_clear:
+	cmpb	$0, g_kitty_active(%rip)
+	je	.LK_clear_noop
 	pushq	%r13
 	pushq	%r12
 	pushq	%rbp
@@ -16602,6 +17002,7 @@ kitty_clear:
 	cmpq	$g_placements+8192, %rbx
 	jne	.LK_99
 .LK_109:
+	movb	$0, g_kitty_active(%rip)
 	xorl	%edi, %edi
 	call	malloc_trim
 	testl	%ebp, %ebp
@@ -16611,6 +17012,7 @@ kitty_clear:
 	popq	%rbp
 	popq	%r12
 	popq	%r13
+.LK_clear_noop:
 	ret
 	.p2align 4,,10
 	.p2align 3
@@ -16624,13 +17026,15 @@ kitty_clear:
 	popq	%rbp
 	popq	%r12
 	popq	%r13
-	jmp	redraw
+	jmp	mark_all_dirty
 	.size	kitty_clear, .-kitty_clear
 	.section	.text.kitty_scroll,"ax",@progbits
 	.p2align 4
 	.globl	kitty_scroll
 	.type	kitty_scroll, @function
 kitty_scroll:
+	cmpb	$0, g_kitty_active(%rip)
+	je	.LK_133
 	testl	%edx, %edx
 	jle	.LK_133
 	pushq	%r15
@@ -16644,6 +17048,7 @@ kitty_scroll:
 	pushq	%rbx
 	movl	$g_placements, %ebx
 	subq	$8, %rsp
+	movb	$0, (%rsp)              # any_remaining = 0
 	movq	xw(%rip), %r15
 	testq	%r15, %r15
 	setne	%r14b
@@ -16651,6 +17056,8 @@ kitty_scroll:
 	.p2align 5
 	.p2align 4,,10
 	.p2align 3
+.LK_115_keep:
+	movb	$1, (%rsp)
 .LK_115:
 	addq	$64, %rbx
 	cmpq	$g_placements+8192, %rbx
@@ -16661,14 +17068,14 @@ kitty_scroll:
 	je	.LK_115
 	movl	28(%rbx), %eax
 	cmpl	%ebp, %eax
-	jg	.LK_115
+	jg	.LK_115_keep
 	cmpl	%r12d, %eax
-	jl	.LK_115
+	jl	.LK_115_keep
 	subl	%r13d, %eax
 	movl	%eax, 28(%rbx)
 	addl	52(%rbx), %eax
 	cmpl	%r12d, %eax
-	jg	.LK_115
+	jg	.LK_115_keep
 	movq	16(%rbx), %rsi
 	testq	%rsi, %rsi
 	je	.LK_117
@@ -16683,6 +17090,10 @@ kitty_scroll:
 	cmpq	$g_placements+8192, %rbx
 	jne	.LK_118
 .LK_136:
+	cmpb	$0, (%rsp)
+	jne	.LK_136_ret
+	movb	$0, g_kitty_active(%rip)
+.LK_136_ret:
 	addq	$8, %rsp
 	popq	%rbx
 	popq	%rbp
@@ -16699,6 +17110,8 @@ kitty_scroll:
 	.globl	kitty_draw
 	.type	kitty_draw, @function
 kitty_draw:
+	cmpb	$0, g_kitty_active(%rip)
+	je	.LK_159
 	movq	dc+240(%rip), %rax
 	testq	%rax, %rax
 	je	.LK_159
@@ -16731,7 +17144,7 @@ kitty_draw:
 .LK_139:
 	addq	$64, %rax
 	cmpq	$g_placements+8192, %rax
-	je	.LK_137
+	je	.LK_137_clear_flag
 .LK_141:
 	movl	(%rax), %edx
 	testl	%edx, %edx
@@ -16823,6 +17236,9 @@ kitty_draw:
 	addq	$64, %rbx
 	cmpq	$g_placements+8192, %rbx
 	jne	.LK_147
+	jmp	.LK_137
+.LK_137_clear_flag:
+	movb	$0, g_kitty_active(%rip)
 .LK_137:
 	addq	$56, %rsp
 	popq	%rbx
@@ -17250,6 +17666,7 @@ place_image:
 	movd	132(%rsp), %xmm7
 	movl	140(%rsp), %edx
 	movl	$1, g_placements(%r14)
+	movb	$1, g_kitty_active(%rip)
 	movd	(%rdi), %xmm0
 	movq	48(%rsp), %rdi
 	punpckldq	%xmm6, %xmm0
@@ -17288,7 +17705,7 @@ place_image:
 	popq	%r13
 	popq	%r14
 	popq	%r15
-	jmp	redraw
+	jmp	mark_all_dirty
 	.p2align 4,,10
 	.p2align 3
 .LK_191:
@@ -17321,6 +17738,7 @@ place_image:
 	movl	$1, 36(%rsp)
 	jmp	.LK_188
 .LK_198:
+	movb	$1, force_full_blit(%rip)
 	addq	$232, %rsp
 	popq	%rbx
 	popq	%rbp
@@ -17328,7 +17746,7 @@ place_image:
 	popq	%r13
 	popq	%r14
 	popq	%r15
-	jmp	kitty_draw
+	ret
 .LK_203:
 	movb	$0, 32(%rsp)
 	xorl	%eax, %eax
@@ -17871,7 +18289,7 @@ kitty_handle:
 	popq	%r13
 	popq	%r14
 	popq	%r15
-	jmp	redraw
+	jmp	mark_all_dirty
 	.p2align 4,,10
 	.p2align 3
 .LK_504:
