@@ -55,10 +55,11 @@ test-term: fiftasm
 	@chmod +x tests/*.sh
 	./tests/run_tests.sh --batch
 
-test-wm: fiwmasm
+test-wm: fiwmasm fimenuasm
 	@chmod +x tests/*.sh
 	./tests/test_fiwmasm_shortcuts.sh
 	./tests/test_fiwmasm_dual_monitor.sh
+	./tests/test_fimenuasm_position.sh
 	./tests/test_fiwmasm_menu_size.sh
 	./tests/test_fiwmasm_float_persist.sh
 	./tests/test_fiwmasm_configure_request.sh

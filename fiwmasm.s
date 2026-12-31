@@ -1475,8 +1475,18 @@ child_exit:
     syscall
 
 child_menu:
+    mov edi, r14d
+    call get_mon_for_ws               /* eax = active workspace monitor (0 or 1) */
     mov r8d, offset str_fimenuasm
-    call execvp_direct
+    mov [rip + out_buf + 0], r8
+    mov qword ptr [rip + out_buf + 8], offset str_flag_m
+    mov ecx, offset str_mon_0
+    mov esi, offset str_mon_1
+    test eax, eax
+    cmovnz ecx, esi
+    mov [rip + out_buf + 16], rcx
+    mov qword ptr [rip + out_buf + 24], 0
+    call execvp_direct_argv
     /* Fallback to legacy menu scripts if fimenuasm is not in PATH */
     mov byte ptr [rip + menu_pending], 1
     mov r9, [rip + saved_home]
@@ -1493,7 +1503,7 @@ child_term:
     jmp child_exit
 
 try_exec_home_rel:
-    mov esi, offset out_buf + 16
+    mov esi, offset out_buf + 32
     mov [rip + out_buf + 0], rsi
     mov qword ptr [rip + out_buf + 8], 0
     mov rdi, rsi
@@ -1505,6 +1515,7 @@ try_exec_home_rel:
 execvp_direct:
     mov [rip + out_buf + 0], r8       /* argv[0] = prog_name */
     mov qword ptr [rip + out_buf + 8], 0
+execvp_direct_argv:
     mov rsi, [rip + term_path_hint]
     test rsi, rsi
     jz 2f
@@ -1522,7 +1533,7 @@ spawn_ret:
     ret
 
 try_exec_path_entry:
-    mov edi, offset out_buf + 16
+    mov edi, offset out_buf + 32
 4:  lodsb
     test al, al
     jz 5f
@@ -1539,7 +1550,7 @@ exec_append_r8:
     call copy_zstr
     push SYS_EXECVE
     pop rax
-    mov edi, offset out_buf + 16
+    mov edi, offset out_buf + 32
     mov esi, offset out_buf + 0
     syscall
     mov rsi, r10
@@ -2989,6 +3000,12 @@ sh_arg_c:
 
 str_fimenuasm:
     .asciz "fimenuasm"
+str_flag_m:
+    .asciz "-m"
+str_mon_0:
+    .asciz "0"
+str_mon_1:
+    .asciz "1"
 str_menu_1:
     .asciz "/dotfiles/scripts/nviciod.sh"
 str_menu_2:

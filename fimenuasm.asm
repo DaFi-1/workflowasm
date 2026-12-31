@@ -16,6 +16,7 @@
  * Supported flags:
  *   -i          match items case-insensitively (default on in script mode)
  *   -l <lines>  override visible match lines
+ *   -m <mon>    display menu on Xinerama monitor index <mon>
  *   -p <prompt> prompt displayed on the left of the search field
  *   -v          print version and exit
  */
@@ -31,6 +32,7 @@
 .equ SYS_MMAP,       9
 .equ SYS_IOCTL,      16
 .equ SYS_DUP2,       33
+.equ SYS_NANOSLEEP,  35
 .equ SYS_SOCKET,     41
 .equ SYS_CONNECT,    42
 .equ SYS_FORK,       57
@@ -54,7 +56,9 @@
 .equ X_MAP_WINDOW,      8
 .equ X_GRAB_KEYBOARD,   31
 .equ X_QUERY_POINTER,   38
+.equ X_TRANSLATE_COORDS, 40
 .equ X_SET_INPUT_FOCUS, 42
+.equ X_GET_INPUT_FOCUS, 43
 .equ X_OPEN_FONT,       45
 .equ X_CREATE_PIXMAP,   53
 .equ X_CREATE_GC,       55
@@ -168,7 +172,9 @@ home_dir:          .quad 0
 opt_prompt:        .quad 0
 opt_prompt_len:    .long 0
 opt_lines:         .long 0
+opt_mon:           .long 0
 opt_icase:         .byte 0
+opt_mon_set:       .byte 0
 script_mode:       .byte 0
 
 .align 4
@@ -322,7 +328,17 @@ parse_args:
     call    parse_uint
     mov     [rip + opt_lines], eax
     jmp     .L_arg_next
-3:  cmp     al, 'p'
+3:  cmp     al, 'm'
+    jne     4f
+    inc     r12
+    cmp     r12, r13
+    jge     .L_arg_done
+    mov     rdi, [r14 + r12*8]
+    call    parse_uint
+    mov     [rip + opt_mon], eax
+    mov     byte ptr [rip + opt_mon_set], 1
+    jmp     .L_arg_next
+4:  cmp     al, 'p'
     jne     .L_arg_next
     inc     r12
     cmp     r12, r13
@@ -692,13 +708,32 @@ x11_connect:
     cmp     byte ptr [rip + x_rep_buf], 1
     jne     exit_fail
 
-    movzx   edx, word ptr [rip + x_rep_buf + 6]
-    shl     edx, 2
+    movzx   r12d, word ptr [rip + x_rep_buf + 6]
+    shl     r12d, 2
+    mov     edx, r12d
     cmp     edx, 16376
-    jg      exit_fail
+    jle     1f
+    mov     edx, 16376
+1:  sub     r12d, edx                   /* remaining setup bytes to drain */
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_rep_buf + 8]
     call    read_exact
+    test    rax, rax
+    js      exit_fail
+2:  test    r12d, r12d
+    jle     3f
+    mov     edx, r12d
+    cmp     edx, 4096
+    jle     4f
+    mov     edx, 4096
+4:  sub     r12d, edx
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_out_buf]      /* reuse empty 4 KB out buf to drain */
+    call    read_exact
+    test    rax, rax
+    js      exit_fail
+    jmp     2b
+3:
 
     lea     rbx, [rip + x_rep_buf + 8]
     mov     eax, [rbx + 4]
@@ -741,7 +776,13 @@ x11_startup_pipeline:
     mov     eax, [rip + x_root]
     mov     [rdi + 4], eax
 
-    /* 2. Queue QueryExtension("XINERAMA") (16B) */
+    /* 2. Queue GetInputFocus() (4B) */
+    push    4
+    pop     rdx
+    call    x11_out_reserve
+    mov     dword ptr [rdi], (1 << 16) | X_GET_INPUT_FOCUS
+
+    /* 3. Queue QueryExtension("XINERAMA") (16B) */
     push    16
     pop     rdx
     call    x11_out_reserve
@@ -750,7 +791,7 @@ x11_startup_pipeline:
     mov     rax, qword ptr [rip + str_xinerama]
     mov     [rdi + 8], rax
 
-    /* 3. Queue GetKeyboardMapping (8B) */
+    /* 4. Queue GetKeyboardMapping (8B) */
     push    8
     pop     rdx
     call    x11_out_reserve
@@ -763,15 +804,19 @@ x11_startup_pipeline:
     mov     [rdi + 5], cl
     mov     word ptr [rdi + 6], 0
 
-    /* Flush all 3 requests in 1 syscall! */
+    /* Flush all 4 requests in 1 syscall! */
     call    x11_flush
 
-    /* Reply 1: QueryPointer */
+    /* Reply 1: QueryPointer (root_x @ +16, root_y @ +18) */
     call    x11_read_reply
-    movsx   r12d, word ptr [rip + x_rep_buf + 20] /* ptr_x */
-    movsx   r13d, word ptr [rip + x_rep_buf + 22] /* ptr_y */
+    movsx   r12d, word ptr [rip + x_rep_buf + 16] /* ptr_x */
+    movsx   r13d, word ptr [rip + x_rep_buf + 18] /* ptr_y */
 
-    /* Reply 2: QueryExtension("XINERAMA") */
+    /* Reply 2: GetInputFocus (focus window @ +8) */
+    call    x11_read_reply
+    mov     r15d, [rip + x_rep_buf + 8]
+
+    /* Reply 3: QueryExtension("XINERAMA") */
     call    x11_read_reply
     xor     r14d, r14d
     cmp     byte ptr [rip + x_rep_buf + 8], 1
@@ -779,7 +824,7 @@ x11_startup_pipeline:
     movzx   r14d, byte ptr [rip + x_rep_buf + 9]  /* xinerama major_opcode */
 
 .L_pipe_km:
-    /* Reply 3: GetKeyboardMapping */
+    /* Reply 4: GetKeyboardMapping */
     call    x11_read_reply
     test    rax, rax
     js      exit_fail
@@ -797,6 +842,33 @@ x11_startup_pipeline:
     /* Optional XineramaQueryScreens if extension present */
     test    r14d, r14d
     jz      .L_mon_done
+
+    /* If -m was not passed and a client window has focus, prefer its monitor over pointer */
+    cmp     byte ptr [rip + opt_mon_set], 0
+    jne     .L_mon_query_screens
+    cmp     r15d, 1
+    jbe     .L_mon_query_screens
+    cmp     r15d, [rip + x_root]
+    je      .L_mon_query_screens
+
+    push    16
+    pop     rdx
+    call    x11_out_reserve
+    mov     dword ptr [rdi], (4 << 16) | X_TRANSLATE_COORDS
+    mov     [rdi + 4], r15d
+    mov     eax, [rip + x_root]
+    mov     [rdi + 8], eax
+    mov     dword ptr [rdi + 12], 0             /* src_x=0, src_y=0 */
+    call    x11_flush
+    call    x11_read_reply
+    test    rax, rax
+    js      .L_mon_query_screens
+    cmp     byte ptr [rip + x_rep_buf + 1], 1   /* same_screen */
+    jne     .L_mon_query_screens
+    movsx   r12d, word ptr [rip + x_rep_buf + 12] /* focus_x */
+    movsx   r13d, word ptr [rip + x_rep_buf + 14] /* focus_y */
+
+.L_mon_query_screens:
     push    4
     pop     rdx
     call    x11_out_reserve
@@ -817,6 +889,21 @@ x11_startup_pipeline:
     lea     rsi, [rip + x_rep_buf + 32]
     call    read_exact
 
+    /* Explicit -m <mon> takes precedence over focus/pointer detection */
+    cmp     byte ptr [rip + opt_mon_set], 0
+    je      .L_mon_auto
+    mov     eax, [rip + opt_mon]
+    cmp     eax, r14d
+    jae     .L_mon_fallback
+    lea     rsi, [rip + x_rep_buf + 32]
+    lea     rsi, [rsi + rax*8]
+    movsx   eax, word ptr [rsi + 0]
+    movsx   ecx, word ptr [rsi + 2]
+    movzx   edx, word ptr [rsi + 4]
+    movzx   r8d, word ptr [rsi + 6]
+    jmp     .L_mon_store
+
+.L_mon_auto:
     xor     ebx, ebx
     lea     rsi, [rip + x_rep_buf + 32]
 .L_mon_loop:
@@ -890,10 +977,10 @@ x11_setup_ui:
 1:  imul    eax, LINE_H
     add     eax, INPUT_H + 1
     mov     [rip + x_win_h], eax
-2:  mov     r11d, [rip + x_mon_w]
-    sub     r11d, MENU_W
-    sar     r11d, 1
-    add     r11d, [rip + x_mon_x]
+2:  mov     r13d, [rip + x_mon_w]
+    sub     r13d, MENU_W
+    sar     r13d, 1
+    add     r13d, [rip + x_mon_x]
     mov     r12d, [rip + x_mon_h]
     sub     r12d, [rip + x_win_h]
     sar     r12d, 1
@@ -909,7 +996,7 @@ x11_setup_ui:
     mov     [rdi + 4], eax
     mov     ecx, [rip + x_root]
     mov     [rdi + 8], ecx
-    mov     [rdi + 12], r11w
+    mov     [rdi + 12], r13w
     mov     [rdi + 14], r12w
     mov     word ptr [rdi + 16], MENU_W
     mov     ecx, [rip + x_win_h]
@@ -973,10 +1060,31 @@ x11_setup_ui:
     mov     eax, [rip + x_win]
     mov     [rdi + 4], eax
 
-    /* 7. SetInputFocus + GrabKeyboard, then 1 single SYS_WRITE! */
+    /* 7. SetInputFocus + GrabKeyboard (retry up to 200x 1ms if WM still holds key grab) */
     call    x11_focus_and_grab
     call    x11_flush
     call    x11_read_reply
+    cmp     byte ptr [rip + x_rep_buf + 1], 0   /* GrabSuccess == 0? */
+    je      .L_grab_ok
+    push    200
+    pop     rbx
+.L_grab_retry:
+    push    1000000                             /* tv_nsec = 1 ms */
+    push    0                                   /* tv_sec = 0 */
+    mov     rdi, rsp
+    xor     esi, esi
+    push    SYS_NANOSLEEP
+    pop     rax
+    syscall
+    add     rsp, 16
+    call    x11_focus_and_grab
+    call    x11_flush
+    call    x11_read_reply
+    cmp     byte ptr [rip + x_rep_buf + 1], 0
+    je      .L_grab_ok
+    dec     rbx
+    jnz     .L_grab_retry
+.L_grab_ok:
     ret
 
 /* x11_queue_gc(eax=gc_id, esi=fg, edx=bg) */
@@ -1365,6 +1473,16 @@ handle_keypress:
     inc     eax
 1:  lea     rsi, [rip + keymap]
     mov     eax, [rsi + rax*4]
+
+    /* Alt (Mod1) held: Alt+q closes menu, ignore other Alt keys */
+    test    ecx, 8
+    jz      .L_hk_no_alt
+    cmp     eax, 'q'
+    je      exit_fail
+    cmp     eax, 'Q'
+    je      exit_fail
+    ret
+.L_hk_no_alt:
 
     /* Select dispatch table: ctrl_key_tbl if Ctrl held, else special_key_tbl */
     lea     rsi, [rip + ctrl_key_tbl]
