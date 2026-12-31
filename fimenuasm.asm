@@ -224,7 +224,7 @@ sockaddr_un:       .space 110
 .align 4
 x_out_len:         .long 0
 x_out_buf:         .space 4096
-x_rep_buf:         .space 8192
+x_rep_buf:         .space 16384
 keymap:            .space 32768
 
 .section .text
@@ -694,7 +694,7 @@ x11_connect:
 
     movzx   edx, word ptr [rip + x_rep_buf + 6]
     shl     edx, 2
-    cmp     edx, 8184
+    cmp     edx, 16376
     jg      exit_fail
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_rep_buf + 8]
