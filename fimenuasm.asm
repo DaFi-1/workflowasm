@@ -79,16 +79,16 @@
 .equ COL_NORM_FG,    0xd0d0d0       /* list text */
 .equ COL_INPUT_BG,   0x000000       /* top search bar background */
 .equ COL_INPUT_FG,   0xffffff       /* search input text */
-.equ COL_SEL_BG,     0x005577       /* selected item background */
-.equ COL_SEL_FG,     0xffffff       /* selected item text */
+.equ COL_SEL_BG,     0xffffff       /* selected item background */
+.equ COL_SEL_FG,     0x000000       /* selected item text */
 
 /* Font & row metrics (core X11 "fixed" 6x13 font) */
 .equ CHAR_W,         6
-.equ LINE_H,         22
-.equ INPUT_H,        26             /* top search field height */
-.equ TEXT_Y_OFF,     15
-.equ INPUT_Y_OFF,    17
-.equ PAD_X,          10
+.equ LINE_H,         16
+.equ INPUT_H,        22             /* top search field height */
+.equ TEXT_Y_OFF,     12
+.equ INPUT_Y_OFF,    15
+.equ PAD_X,          8
 
 /* Buffer sizes */
 .equ STDIN_CAP,      (1024 * 1024)
