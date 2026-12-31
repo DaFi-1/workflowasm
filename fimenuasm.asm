@@ -559,15 +559,14 @@ load_scripts_dir:
     /* Sort items alphabetically (insertion sort) */
     cmp     r15d, 2
     jl      .L_lsd_done
-    mov     ebx, 1                      /* i = 1 */
+    mov     rbx, 1                      /* i = 1 */
 .L_sort_outer:
     cmp     ebx, r15d
     jge     .L_lsd_done
     mov     r12, [r14 + rbx*8]          /* key */
-    mov     ecx, ebx
-    dec     ecx                         /* j = i - 1 */
+    lea     rcx, [rbx - 1]              /* j = i - 1 (64-bit signed) */
 .L_sort_inner:
-    test    ecx, ecx
+    test    rcx, rcx
     js      .L_sort_place
     mov     rdi, [r14 + rcx*8]
     mov     rsi, r12
@@ -578,11 +577,11 @@ load_scripts_dir:
     jle     .L_sort_place
     mov     rdx, [r14 + rcx*8]
     mov     [r14 + rcx*8 + 8], rdx
-    dec     ecx
+    dec     rcx
     jmp     .L_sort_inner
 .L_sort_place:
     mov     [r14 + rcx*8 + 8], r12
-    inc     ebx
+    inc     rbx
     jmp     .L_sort_outer
 
 .L_lsd_done:
