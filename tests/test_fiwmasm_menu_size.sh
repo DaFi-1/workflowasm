@@ -31,7 +31,7 @@ chmod +x "$TMP/dotfiles/scripts/nviciod.sh"
 Xephyr "$DISP" -screen 800x600 -ac -noreset >/dev/null 2>&1 &
 XE_PID=$!
 sleep 0.7
-PATH="$PWD:$PATH" HOME="$TMP" DISPLAY="$DISP" ./fiwmasm >/dev/null 2>&1 &
+PATH="/usr/bin:/bin" HOME="$TMP" DISPLAY="$DISP" ./fiwmasm >/dev/null 2>&1 &
 WM_PID=$!
 sleep 0.9
 

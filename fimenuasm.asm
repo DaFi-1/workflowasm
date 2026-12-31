@@ -16,6 +16,7 @@
  * Supported flags:
  *   -i          match items case-insensitively (default on in script mode)
  *   -l <lines>  override visible match lines
+ *   -g <x,y,w,h> display menu centered on monitor rect x,y,w,h
  *   -m <mon>    display menu on Xinerama monitor index <mon>
  *   -p <prompt> prompt displayed on the left of the search field
  *   -v          print version and exit
@@ -175,6 +176,7 @@ opt_lines:         .long 0
 opt_mon:           .long 0
 opt_icase:         .byte 0
 opt_mon_set:       .byte 0
+opt_geom_set:      .byte 0
 script_mode:       .byte 0
 
 .align 4
@@ -328,8 +330,40 @@ parse_args:
     call    parse_uint
     mov     [rip + opt_lines], eax
     jmp     .L_arg_next
-3:  cmp     al, 'm'
+3:  cmp     al, 'g'
     jne     4f
+    inc     r12
+    cmp     r12, r13
+    jge     .L_arg_done
+    mov     rdi, [r14 + r12*8]
+    call    parse_int
+    mov     r8d, eax
+    cmp     byte ptr [rdi], ','
+    jne     .L_arg_next
+    inc     rdi
+    call    parse_int
+    mov     r9d, eax
+    cmp     byte ptr [rdi], ','
+    jne     .L_arg_next
+    inc     rdi
+    call    parse_int
+    mov     r10d, eax
+    cmp     byte ptr [rdi], ','
+    jne     .L_arg_next
+    inc     rdi
+    call    parse_int
+    test    r10d, r10d
+    jle     .L_arg_next
+    test    eax, eax
+    jle     .L_arg_next
+    mov     [rip + x_mon_x], r8d
+    mov     [rip + x_mon_y], r9d
+    mov     [rip + x_mon_w], r10d
+    mov     [rip + x_mon_h], eax
+    mov     byte ptr [rip + opt_geom_set], 1
+    jmp     .L_arg_next
+4:  cmp     al, 'm'
+    jne     5f
     inc     r12
     cmp     r12, r13
     jge     .L_arg_done
@@ -338,7 +372,7 @@ parse_args:
     mov     [rip + opt_mon], eax
     mov     byte ptr [rip + opt_mon_set], 1
     jmp     .L_arg_next
-4:  cmp     al, 'p'
+5:  cmp     al, 'p'
     jne     .L_arg_next
     inc     r12
     cmp     r12, r13
@@ -753,11 +787,13 @@ x11_connect:
 
     mov     eax, [rsi + 0]
     mov     [rip + x_root], eax
+    cmp     byte ptr [rip + opt_geom_set], 0
+    jne     1f
     movzx   eax, word ptr [rsi + 20]
     mov     [rip + x_mon_w], eax
     movzx   eax, word ptr [rsi + 22]
     mov     [rip + x_mon_h], eax
-    mov     eax, [rsi + 32]
+1:  mov     eax, [rsi + 32]
     mov     [rip + x_visual], eax
     movzx   eax, byte ptr [rsi + 38]
     mov     [rip + x_root_depth], eax
@@ -838,6 +874,10 @@ x11_startup_pipeline:
 1:  mov     edi, [rip + x_fd]
     lea     rsi, [rip + keymap]
     call    read_exact
+
+    /* Explicit -g x,y,w,h skips Xinerama/focus/pointer detection completely */
+    cmp     byte ptr [rip + opt_geom_set], 0
+    jne     .L_mon_done
 
     /* Optional XineramaQueryScreens if extension present */
     test    r14d, r14d
@@ -1817,6 +1857,26 @@ strcmp:
     ret
 3:  xor     eax, eax
     ret
+
+parse_int:
+    xor     eax, eax
+    xor     edx, edx
+    cmp     byte ptr [rdi], '-'
+    jne     1f
+    inc     edx
+    inc     rdi
+1:  movzx   ecx, byte ptr [rdi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      2f
+    imul    eax, 10
+    add     eax, ecx
+    inc     rdi
+    jmp     1b
+2:  test    edx, edx
+    jz      3f
+    neg     eax
+3:  ret
 
 parse_uint:
     xor     eax, eax

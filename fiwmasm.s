@@ -1477,14 +1477,24 @@ child_exit:
 child_menu:
     mov edi, r14d
     call get_mon_for_ws               /* eax = active workspace monitor (0 or 1) */
+    shl eax, 4
+    lea rsi, [mon_geom + rax]         /* rsi -> [x, y, w, h] */
+    mov edi, offset out_buf + 32
+    push 4
+    pop rcx
+1:  mov eax, [rsi]
+    add rsi, 4
+    call fmt_i32
+    mov al, ','
+    stosb
+    loop 1b
+    mov byte ptr [rdi - 1], 0         /* NUL-terminate "x,y,w,h" */
+
+    mov rdx, [rip + saved_envp]       /* restore envp clobbered by fmt_i32 */
     mov r8d, offset str_fimenuasm
     mov [rip + out_buf + 0], r8
-    mov qword ptr [rip + out_buf + 8], offset str_flag_m
-    mov ecx, offset str_mon_0
-    mov esi, offset str_mon_1
-    test eax, eax
-    cmovnz ecx, esi
-    mov [rip + out_buf + 16], rcx
+    mov qword ptr [rip + out_buf + 8], offset str_flag_g
+    mov qword ptr [rip + out_buf + 16], offset out_buf + 32
     mov qword ptr [rip + out_buf + 24], 0
     call execvp_direct_argv
     /* Fallback to legacy menu scripts if fimenuasm is not in PATH */
@@ -1503,7 +1513,7 @@ child_term:
     jmp child_exit
 
 try_exec_home_rel:
-    mov esi, offset out_buf + 32
+    mov esi, offset out_buf + 64
     mov [rip + out_buf + 0], rsi
     mov qword ptr [rip + out_buf + 8], 0
     mov rdi, rsi
@@ -1533,7 +1543,7 @@ spawn_ret:
     ret
 
 try_exec_path_entry:
-    mov edi, offset out_buf + 32
+    mov edi, offset out_buf + 64
 4:  lodsb
     test al, al
     jz 5f
@@ -1550,7 +1560,7 @@ exec_append_r8:
     call copy_zstr
     push SYS_EXECVE
     pop rax
-    mov edi, offset out_buf + 32
+    mov edi, offset out_buf + 64
     mov esi, offset out_buf + 0
     syscall
     mov rsi, r10
@@ -1561,6 +1571,30 @@ copy_zstr:
     stosb
     test al, al
     jnz 1b
+    ret
+
+/* fmt_i32(eax = int32, rdi = dst) -> rdi = end; preserves rcx, rsi */
+fmt_i32:
+    test eax, eax
+    jns 1f
+    neg eax
+    mov byte ptr [rdi], '-'
+    inc rdi
+1:  push rcx
+    xor ecx, ecx
+    push 10
+    pop r8
+2:  xor edx, edx
+    div r8d
+    add dl, '0'
+    push rdx
+    inc ecx
+    test eax, eax
+    jnz 2b
+3:  pop rax
+    stosb
+    loop 3b
+    pop rcx
     ret
 
 /*
@@ -2154,6 +2188,16 @@ detect_monitors:
     cmp edi, offset mon_geom + 32
     jl 1b
 
+    /* Normalize left-to-right (mon_geom[0].x <= mon_geom[1].x) so xrandr --primary
+       reordering Xinerama head #0/#1 never swaps WS 9 (Mon 0) and WS 1-8 (Mon 1) */
+    movdqa xmm0, [rip + mon_geom + 0]
+    movdqa xmm1, [rip + mon_geom + 16]
+    mov eax, [rip + mon_geom + 0]
+    cmp eax, [rip + mon_geom + 16]
+    jle 2f
+    movdqa [rip + mon_geom + 0], xmm1
+    movdqa [rip + mon_geom + 16], xmm0
+2:
     or bpl, 8                           /* Set bit 3 (is_dual_mon = 1) */
     mov word ptr [rip + mon_cur_ws], 8        /* Mon 0 = WS 9 (8), Mon 1 = WS 1 (0) */
 
@@ -3000,12 +3044,8 @@ sh_arg_c:
 
 str_fimenuasm:
     .asciz "fimenuasm"
-str_flag_m:
-    .asciz "-m"
-str_mon_0:
-    .asciz "0"
-str_mon_1:
-    .asciz "1"
+str_flag_g:
+    .asciz "-g"
 str_menu_1:
     .asciz "/dotfiles/scripts/nviciod.sh"
 str_menu_2:
