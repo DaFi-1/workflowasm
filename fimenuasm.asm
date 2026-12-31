@@ -197,6 +197,7 @@ scroll_idx:        .long 0
 input_buf:         .space INPUT_CAP
 input_len:         .long 0
 cursor_pos:        .long 0
+counter_buf:       .space 32
 
 /* Script directory & exec path buffers */
 scripts_dir:       .space 512
@@ -1301,6 +1302,30 @@ draw_menu:
     mov     r8d, INPUT_H - 10
     call    x11_fill_rect
 
+    /* 6b. Draw right-aligned counter "cur/total" in top search bar */
+    lea     rdi, [rip + counter_buf]
+    mov     eax, [rip + matches_cnt]
+    test    eax, eax
+    jz      .L_cnt_zero
+    mov     eax, [rip + sel_idx]
+    inc     eax
+.L_cnt_zero:
+    call    format_uint
+    mov     byte ptr [rdi], '/'
+    inc     rdi
+    mov     eax, [rip + matches_cnt]
+    call    format_uint
+    lea     rcx, [rip + counter_buf]
+    mov     r8, rdi
+    sub     r8, rcx                     /* r8d = counter_len */
+    mov     eax, r8d
+    imul    eax, CHAR_W
+    mov     esi, MENU_W - PAD_X
+    sub     esi, eax
+    mov     eax, [rip + x_gc_txt_norm]
+    mov     edx, INPUT_Y_OFF
+    call    x11_draw_text
+
     /* 7. Draw vertical list of matches below the separator */
     mov     r13d, [rip + scroll_idx]
     mov     r14, [rip + matches_ptr]
@@ -1787,6 +1812,44 @@ parse_uint:
     inc     rdi
     jmp     .L_pu
 .L_pu_done:
+    ret
+
+/* format_uint(eax = val, rdi = dst) -> rdi advanced past last digit */
+format_uint:
+    push    rbx
+    push    rcx
+    push    rdx
+    mov     ecx, 10
+    mov     rbx, rdi
+    test    eax, eax
+    jnz     .L_fu_div
+    mov     byte ptr [rdi], '0'
+    inc     rdi
+    jmp     .L_fu_done
+.L_fu_div:
+    xor     edx, edx
+    div     ecx
+    add     dl, '0'
+    mov     [rdi], dl
+    inc     rdi
+    test    eax, eax
+    jnz     .L_fu_div
+    /* Reverse digits in [rbx .. rdi-1] */
+    lea     rcx, [rdi - 1]
+.L_fu_rev:
+    cmp     rbx, rcx
+    jge     .L_fu_done
+    mov     al, [rbx]
+    mov     dl, [rcx]
+    mov     [rbx], dl
+    mov     [rcx], al
+    inc     rbx
+    dec     rcx
+    jmp     .L_fu_rev
+.L_fu_done:
+    pop     rdx
+    pop     rcx
+    pop     rbx
     ret
 
 read_exact:
