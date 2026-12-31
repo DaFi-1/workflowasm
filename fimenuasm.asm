@@ -57,7 +57,9 @@
 .equ X_QUERY_POINTER,   38
 .equ X_SET_INPUT_FOCUS, 42
 .equ X_OPEN_FONT,       45
+.equ X_CREATE_PIXMAP,   53
 .equ X_CREATE_GC,       55
+.equ X_COPY_AREA,       62
 .equ X_POLY_FILL_RECT,  70
 .equ X_IMAGE_TEXT8,     76
 .equ X_QUERY_EXTENSION, 98
@@ -166,8 +168,10 @@ x_rid_base:        .long 0
 x_rid_next:        .long 0
 x_root:            .long 0
 x_visual:          .long 0
+x_root_depth:      .long 0
 x_syms_per_kc:     .long 0
 x_win:             .long 0
+x_pix:             .long 0
 x_font:            .long 0
 x_gc_bg_norm:      .long 0
 x_gc_bg_input:     .long 0
@@ -207,6 +211,8 @@ keymap:            .space 32768
 
 /* X11 I/O buffers */
 .align 4
+x_out_len:         .long 0
+x_out_buf:         .space 16384
 x_req_buf:         .space 4096
 x_rep_buf:         .space 16384
 sockaddr_un:       .space 110
@@ -718,6 +724,8 @@ x11_connect:
     mov     [rip + x_mon_h], eax
     mov     eax, [rsi + 32]
     mov     [rip + x_visual], eax
+    movzx   eax, byte ptr [rsi + 38]
+    mov     [rip + x_root_depth], eax
     ret
 
 /* ============================================================================
@@ -921,6 +929,25 @@ x11_setup_ui:
     mov     edx, 48
     call    write_exact
 
+    /* 3b. CreatePixmap for tear-free double-buffering */
+    call    x11_alloc_id
+    mov     [rip + x_pix], eax
+    lea     rdi, [rip + x_req_buf]
+    mov     byte ptr [rdi], X_CREATE_PIXMAP
+    mov     ecx, [rip + x_root_depth]
+    mov     [rdi + 1], cl
+    mov     word ptr [rdi + 2], 4       /* 4 dwords = 16 bytes */
+    mov     [rdi + 4], eax              /* pid */
+    mov     ecx, [rip + x_win]
+    mov     [rdi + 8], ecx              /* drawable */
+    mov     word ptr [rdi + 12], MENU_W
+    mov     ecx, [rip + x_win_h]
+    mov     [rdi + 14], cx
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_req_buf]
+    mov     edx, 16
+    call    write_exact
+
     /* 4. Create GCs for fills (PolyFillRectangle uses Foreground!) */
     call    x11_alloc_id
     mov     [rip + x_gc_bg_norm], eax
@@ -983,18 +1010,19 @@ x11_create_gc:
     lea     rdi, [rip + x_req_buf]
     mov     byte ptr [rdi], X_CREATE_GC
     mov     byte ptr [rdi + 1], 0
-    mov     word ptr [rdi + 2], 7
+    mov     word ptr [rdi + 2], 8       /* 4 + 4 value dwords = 32 bytes */
     mov     [rdi + 4], eax
     mov     ecx, [rip + x_win]
     mov     [rdi + 8], ecx
-    mov     dword ptr [rdi + 12], 0x400c /* Foreground|Background|Font */
+    mov     dword ptr [rdi + 12], 0x1400c /* Foreground|Background|Font|GraphicsExposures */
     mov     [rdi + 16], esi
     mov     [rdi + 20], edx
     mov     ecx, [rip + x_font]
     mov     [rdi + 24], ecx
+    mov     dword ptr [rdi + 28], 0     /* graphics_exposures = False */
     mov     edi, [rip + x_fd]
     lea     rsi, [rip + x_req_buf]
-    mov     edx, 28
+    mov     edx, 32
     call    write_exact
     ret
 
@@ -1328,28 +1356,81 @@ draw_menu:
     jmp     .L_vert_loop
 
 .L_draw_done:
+    /* 8. Atomic blit: CopyArea(x_pix -> x_win) + single flush syscall */
+    mov     edx, 28
+    call    x11_out_reserve
+    mov     byte ptr [rdi], X_COPY_AREA
+    mov     byte ptr [rdi + 1], 0
+    mov     word ptr [rdi + 2], 7
+    mov     eax, [rip + x_pix]
+    mov     [rdi + 4], eax
+    mov     eax, [rip + x_win]
+    mov     [rdi + 8], eax
+    mov     eax, [rip + x_gc_bg_norm]
+    mov     [rdi + 12], eax
+    mov     dword ptr [rdi + 16], 0     /* src_x=0, src_y=0 */
+    mov     dword ptr [rdi + 20], 0     /* dst_x=0, dst_y=0 */
+    mov     word ptr [rdi + 24], MENU_W
+    mov     eax, [rip + x_win_h]
+    mov     [rdi + 26], ax
+    call    x11_flush
     ret
 
-/* x11_fill_rect(eax=gc, esi=x, edx=y, ecx=w, r8d=h) */
+/* x11_out_reserve(edx = bytes) -> rdi = write pointer inside x_out_buf */
+x11_out_reserve:
+    mov     r11d, [rip + x_out_len]
+    lea     r10d, [r11d + edx]
+    cmp     r10d, 16384
+    jle     .L_res_ok
+    push    rax
+    push    rcx
+    push    rdx
+    push    rsi
+    push    r8
+    call    x11_flush
+    pop     r8
+    pop     rsi
+    pop     rdx
+    pop     rcx
+    pop     rax
+    xor     r11d, r11d
+    mov     r10d, edx
+.L_res_ok:
+    mov     [rip + x_out_len], r10d
+    lea     rdi, [rip + x_out_buf]
+    add     rdi, r11
+    ret
+
+x11_flush:
+    mov     edx, [rip + x_out_len]
+    test    edx, edx
+    jle     .L_fl_ret
+    mov     dword ptr [rip + x_out_len], 0
+    mov     edi, [rip + x_fd]
+    lea     rsi, [rip + x_out_buf]
+    call    write_exact
+.L_fl_ret:
+    ret
+
+/* x11_fill_rect(eax=gc, esi=x, edx=y, ecx=w, r8d=h) -> draws to offscreen x_pix */
 x11_fill_rect:
-    lea     rdi, [rip + x_req_buf]
+    push    rdx
+    mov     edx, 20
+    call    x11_out_reserve
+    pop     rdx
     mov     byte ptr [rdi], X_POLY_FILL_RECT
     mov     byte ptr [rdi + 1], 0
     mov     word ptr [rdi + 2], 5
-    mov     r9d, [rip + x_win]
+    mov     r9d, [rip + x_pix]
     mov     [rdi + 4], r9d
     mov     [rdi + 8], eax
     mov     [rdi + 12], si
     mov     [rdi + 14], dx
     mov     [rdi + 16], cx
     mov     [rdi + 18], r8w
-    mov     edi, [rip + x_fd]
-    lea     rsi, [rip + x_req_buf]
-    mov     edx, 20
-    call    write_exact
     ret
 
-/* x11_draw_text(eax=gc, esi=x, edx=y, rcx=str, r8d=len) */
+/* x11_draw_text(eax=gc, esi=x, edx=y, rcx=str, r8d=len) -> draws to offscreen x_pix */
 x11_draw_text:
     test    r8d, r8d
     jle     .L_dt_ret
@@ -1357,28 +1438,27 @@ x11_draw_text:
     jle     .L_dt_len_ok
     mov     r8d, 255
 .L_dt_len_ok:
-    lea     rdi, [rip + x_req_buf]
-    mov     byte ptr [rdi], X_IMAGE_TEXT8
-    mov     [rdi + 1], r8b
+    /* req_len in dwords = (16 + len + 3) / 4; bytes = req_len * 4 */
     lea     r9d, [r8d + 19]
     shr     r9d, 2
+    push    rdx
+    mov     edx, r9d
+    shl     edx, 2
+    call    x11_out_reserve
+    pop     rdx
+    mov     byte ptr [rdi], X_IMAGE_TEXT8
+    mov     [rdi + 1], r8b
     mov     [rdi + 2], r9w
-    mov     r10d, [rip + x_win]
+    mov     r10d, [rip + x_pix]
     mov     [rdi + 4], r10d
     mov     [rdi + 8], eax
     mov     [rdi + 12], si
     mov     [rdi + 14], dx
 
-    push    r9
     add     rdi, 16
     mov     rsi, rcx
     mov     ecx, r8d
     rep     movsb
-    pop     rdx
-    shl     edx, 2
-    mov     edi, [rip + x_fd]
-    lea     rsi, [rip + x_req_buf]
-    call    write_exact
 .L_dt_ret:
     ret
 
