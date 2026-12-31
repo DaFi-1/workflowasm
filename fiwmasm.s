@@ -922,9 +922,8 @@ ws_cycle_done:
     jmp event_loop
 
 key_menu:
-    mov byte ptr [rip + menu_pending], 1
     push 1
-    pop rsi                     /* rsi = 1: direct execve menu (zero /bin/sh!) */
+    pop rsi                     /* rsi = 1: direct execve menu (fimenuasm -> fallback scripts) */
     call spawn_cmd
     jmp event_loop
 
@@ -1476,6 +1475,10 @@ child_exit:
     syscall
 
 child_menu:
+    mov r8d, offset str_fimenuasm
+    call execvp_direct
+    /* Fallback to legacy menu scripts if fimenuasm is not in PATH */
+    mov byte ptr [rip + menu_pending], 1
     mov r9, [rip + saved_home]
     test r9, r9
     jz child_term
@@ -2984,6 +2987,8 @@ sh_bin:
 sh_arg_c:
     .asciz "-c"
 
+str_fimenuasm:
+    .asciz "fimenuasm"
 str_menu_1:
     .asciz "/dotfiles/scripts/nviciod.sh"
 str_menu_2:

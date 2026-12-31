@@ -75,9 +75,9 @@
 .equ BORDER_PX,      1              /* 1px white border */
 .equ COL_BORDER,     0xffffff       /* border & separator color */
 
-.equ COL_NORM_BG,    0x141414       /* list background */
+.equ COL_NORM_BG,    0x000000       /* list background */
 .equ COL_NORM_FG,    0xd0d0d0       /* list text */
-.equ COL_INPUT_BG,   0x1e1e1e       /* top search bar background */
+.equ COL_INPUT_BG,   0x000000       /* top search bar background */
 .equ COL_INPUT_FG,   0xffffff       /* search input text */
 .equ COL_SEL_BG,     0x005577       /* selected item background */
 .equ COL_SEL_FG,     0xffffff       /* selected item text */
